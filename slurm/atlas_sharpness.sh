@@ -4,47 +4,36 @@
 #SBATCH -p basic
 #SBATCH -N 1
 #SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=12
-#SBATCH --mem=64G
-#SBATCH --time=06:00:00
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=24G
+#SBATCH --time=01:30:00
 #SBATCH --output=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/logs/%x-%j.out
 #SBATCH --error=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/logs/%x-%j.err
 #
-# Atlas sharpness decomposition on Mindboggle (scripts/atlas_sharpness.py; CPU, tf10_nv.sif,
-# numpy/scipy only). One `run` per method (fields + atlas_seg from that method's
-# results/eval_mindboggle/<method>/summary.json), then `report` -> $OUT/compare.md + spectra.png.
-# Finished methods are skipped (summary.json exists), so a resubmission resumes.
+# Atlas sharpness comparison on Mindboggle (scripts/atlas_sharpness.py, CPU only, inside tf10_nv.sif).
+# Default methods: our two 101-subject atlases (retrain sweep step 3000; m9 step 5000 float32),
+# MultiMorph and BrainMorph tps_0. Output: $OUT/{sharpness.json, atlases.png, spread.png}.
 # DO NOT submit without Jay's approval (cluster-access rules).
-#
-# Env: METHODS (space-separated eval_mindboggle names; 'identity' = affine-aligned inputs),
-#      OUT (default $PROJ/results/atlas_sharpness/mindboggle), WORKERS, LIMIT (smoke: N subjects).
-# Cost: ~15-40 s per subject per core (local 15 s) -> ~5-10 min per method on 12 workers;
-#       ~1.5 GB per worker + ~0.4 GB per returned accumulator set.
+#   sbatch slurm/atlas_sharpness.sh            (OUT, METHODS, SEGS env overrides)
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/brain-group-rad}
 SIF=${SIF:-/autofs/space/crater_001/users/jn85/Singularity_Files/tf10_nv.sif}
-PROCESSED=${PROCESSED:-$PROJ/data/processed/mindboggle}
+PR=$PROJ/results/predict_mindboggle
+BL=$PROJ/baselines
 OUT=${OUT:-$PROJ/results/atlas_sharpness/mindboggle}
-WORKERS=${WORKERS:-${SLURM_CPUS_PER_TASK:-12}}
-LIMIT=${LIMIT:-0}
-METHODS=${METHODS:-identity r1_v3_gB_tta_flip8_rc2 r1_v3_gB_tta_none_rc2 multimorph_baseline ants_syn brainmorph_tps0 r1_cfgB_s6000_sm15_real_tta_flip8_rc2 r1_cfgB_s6000_sm12.5_real_tta_flip8_rc2}
+ARGS=(--out "$OUT"
+      --seg "$PR/r1sw_lr1e-4_s3000_deform/fields/atlas_seg.nii.gz"
+      --seg "$BL/multimorph/mindboggle_results/atlas_seg.nii.gz"
+      --method "ours_r1sw_s3000=$PR/r1sw_lr1e-4_s3000_deform/fields/atlas.nii.gz,$PR/r1sw_lr1e-4_s3000_deform/fields/*_T1w_moved.nii.gz"
+      --method "ours_m9_s5000_f32=$PR/m9_best_deform_5000_deform_f32/fields/atlas.nii.gz,$PR/m9_best_deform_5000_deform_f32/fields/*_T1w_moved.nii.gz"
+      --method "multimorph=$BL/multimorph/mindboggle_results/atlas.nii.gz,$BL/multimorph/mindboggle_results/*_T1w_moved.nii.gz"
+      --method "brainmorph_tps0=$BL/brainmorph/mindboggle_results/tps_0/atlas.nii.gz,$BL/brainmorph/mindboggle_results/tps_0/*_T1w_moved.nii.gz")
 mkdir -p "$OUT"
 echo "host $(hostname)  job ${SLURM_JOB_ID:-none}  repo $(git -C "$REPO" log --oneline -1)"
-export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-py() { singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python scripts/atlas_sharpness.py "$@"' \
-    sharp "$REPO" "$@" </dev/null; }
-py selftest --workers 2 || { echo "selftest FAILED"; exit 1; }
-fail=0
-for m in $METHODS; do
-    if [ "$m" = "identity" ]; then
-        py run --processed-dir "$PROCESSED" --name identity --identity --out "$OUT" --workers "$WORKERS" --limit "$LIMIT" || fail=1
-    else
-        S=$PROJ/results/eval_mindboggle/$m/summary.json
-        if [ ! -f "$S" ]; then echo "MISSING $S"; fail=1; continue; fi
-        py run --processed-dir "$PROCESSED" --name "$m" --eval-summary "$S" --out "$OUT" --workers "$WORKERS" --limit "$LIMIT" || fail=1
-    fi
-done
-py report --out "$OUT" --order "$(echo $METHODS | tr ' ' ',')" || fail=1
-echo "exit status $fail"
-exit $fail
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 MPLBACKEND=Agg
+singularity exec -B /autofs "$SIF" bash -c 'cd "$1" && shift && python scripts/atlas_sharpness.py "$@"' \
+    sharp "$REPO" "${ARGS[@]}" </dev/null
+rc=$?
+echo "exit status $rc"
+exit $rc
