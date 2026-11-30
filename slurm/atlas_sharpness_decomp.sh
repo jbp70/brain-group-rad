@@ -46,5 +46,21 @@ for m in $METHODS; do
     fi
 done
 py report --out "$OUT" --order "$(echo $METHODS | tr ' ' ',')" || fail=1
+# Sulcal-CSF / cortical log-Jacobian per image (scripts/moved_detail.py, run on old models on
+# 2026-11-02) for the current methods; uses each method's own moved images. MOVED_DETAIL=0 skips it.
+if [ "${MOVED_DETAIL:-1}" = "1" ] && [ "$LIMIT" = "0" ]; then
+    MD=()
+    for m in $METHODS; do
+        [ "$m" = "identity" ] && continue
+        S=$PROJ/results/eval_mindboggle/$m/summary.json
+        [ -f "$S" ] || continue
+        FWD=$(grep -o '"fwd": *"[^"]*"' "$S" | head -1 | sed 's/^"fwd": *"//; s/"$//')
+        MOV=${FWD/_fwd.nii.gz/_moved.nii.gz}
+        n=$(ls ${MOV/\{subject_dir\}/*} 2>/dev/null | wc -l)
+        if [ "$n" -gt 0 ]; then MD+=(--method "$m=$MOV,$FWD"); else echo "moved_detail: no moved images for $m"; fi
+    done
+    singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python scripts/moved_detail.py "$@"' \
+        md "$REPO" --processed-dir "$PROCESSED" --out "$OUT/moved_detail" --workers "$WORKERS" "${MD[@]}" </dev/null || fail=1
+fi
 echo "exit status $fail"
 exit $fail
