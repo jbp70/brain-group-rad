@@ -19,7 +19,12 @@ BRANCH_NOTE = ("rigid and affine are alternatives; the deform branch was trained
 LEVEL_KEYS = ("l1", "l2", "l4")
 RUN_CHUNK_DEFAULTS = {"l1": 2, "l2": 8, "l4": 32}
 # File names `run` writes into --out (design 5.2, 8).
-OUTPUT_NAMES = ("predict.json", "atlas.nii.gz", "atlas_seg.nii.gz", "tta_spread.csv")
+OUTPUT_NAMES = ("predict.json", "atlas.nii.gz", "atlas_seg.nii.gz", "tta_spread.csv",
+                # --template jacw / learned (learned-template design 9.2)
+                "atlas_mean.nii.gz", "atlas_seg_vote.nii.gz", "atlas_jacw.nii.gz", "atlas_learned.nii.gz",
+                "atlas_delta.nii.gz", "template_stats.npz")
+TEMPLATE_MODES = ("auto", "mean", "jacw", "learned")   # inference.template.MODES
+LINEAR_BRANCHES = ("rigid", "affine")
 TTA_MODES = ("none", "flip8")   # inference.tta.MODES (kept TF-free and import-free here)
 RECENTER_BRANCHES = ("deform", "affine+deform")   # inference.recenter.RECENTER_BRANCHES
 OUTPUT_PATTERNS = ("*_fwd.nii.gz", "*_inv.nii.gz", "*_moved.nii.gz")
@@ -156,6 +161,15 @@ def build_parser():
                         "written forward displacement is ~0; pairwise maps unchanged; moved images, "
                         "atlas and atlas_seg use the corrected fields. --branches deform or "
                         "affine+deform only (0 = off, default)")
+    r.add_argument("--template", choices=TEMPLATE_MODES, default="auto",
+                   help="atlas written as atlas.nii.gz: mean = plain mean + majority vote (today's "
+                        "outputs); jacw = Jacobian-weighted mean A_J + weighted vote; learned = A_J + "
+                        "the checkpoint's template head. auto (default; first match): rigid / affine "
+                        "-> mean; checkpoint without a template record -> mean; record without a "
+                        "head -> jacw; head with a partial --levels plan -> jacw; head, full chain, "
+                        "--branches deform -> learned; head, full chain, affine+deform -> jacw. "
+                        "jacw / learned also write atlas_mean, atlas_seg_vote, atlas_jacw "
+                        "(learned: atlas_learned, atlas_delta) and template_stats.npz")
     r.add_argument("--overwrite", action="store_true", help="allow an --out directory with earlier outputs")
     e = sub.add_parser("linear-eval",
                        help="rigid / affine errors against seeded synthetic misalignments (design 7.3)")
@@ -239,6 +253,9 @@ def validate(args, parser):
             parser.error("--recenter needs --branches %s (got %s: rigid / affine outputs are linear "
                          "maps; a common non-linear correction would make them non-linear)"
                          % (" or ".join(RECENTER_BRANCHES), args.branches))
+        if args.template in ("jacw", "learned") and args.branches in LINEAR_BRANCHES:
+            parser.error("--template %s needs --branches deform or affine+deform (got %s: the template "
+                         "belongs to the deformable output)" % (args.template, args.branches))
         _validate_out_dir(args, parser, OUTPUT_NAMES, OUTPUT_PATTERNS)
     elif args.command == "linear-eval":
         args.branches = args.task               # no --branches flag (plan D9)

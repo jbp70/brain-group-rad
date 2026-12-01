@@ -20,6 +20,11 @@ per subject (template space)
   inv_err_fwd_mm / _max                   |fwd_i then inv_i| = |compose(fwd_i, inv_i)|, atlas mask
   inv_err_inv_mm / _max                   |compose(inv_i, fwd_i)|, subject mask
   template_hd95 (--hd95)                  mean HD95 over labels, warped labels_i vs atlas segmentation
+  forward_lncc / forward_ncc              (--forward-metrics, off by default) the atlas image warped into
+                                          subject i (inv_i, trilinear) vs image_i, subject mask image > 0
+                                          (the forward atlas -> subject fit; training's forward LNCC uses
+                                          the dilated train18 foreground ROI instead; summary.json then
+                                          gains 'forward_metrics' {mask, window, note})
 per pair i -> j (labels/image of i moved to j with u_ij = compose(inv_j, fwd_i), j's mask)
   pair_dice[...], pair_ncc, pair_lncc, pair_fold_pct, pair_logjac_std, pair_hd95 (--hd95)
 group
@@ -66,6 +71,11 @@ log = logging.getLogger("evaluation")
 
 # Shared read-only state for forked workers (set before each Pool is created).
 S: Dict[str, object] = {}
+# summary.json 'forward_metrics' record of --forward-metrics (+ 'window'; learned-template NIT N2-7).
+FORWARD_METRICS_RECORD = {
+    "mask": "image > 0",
+    "note": "training forward LNCC uses the dilated train18 foreground ROI (losses.ncc_roi); "
+            "this metric uses the subject image > 0"}
 
 
 # ------------------------------------------------------------------ subjects
@@ -233,6 +243,13 @@ def _pass2(i: int):
     wimg = S["warped_images"][i]
     row["template_ncc"] = M.ncc(wimg, S["atlas"], am)
     row["template_lncc"] = M.lncc(wimg, S["atlas"], am, S["lncc_window"])
+    if S.get("forward_metrics"):
+        fimg = F.warp(S["atlas"], inv, 1)                 # atlas -> subject i (forward model)
+        if not sm.any():
+            log.warning("forward metrics of %s: empty subject mask (image > 0); NaN", sub["subject"])
+        row["forward_lncc"] = M.lncc(fimg, S["images"][i], sm, S["lncc_window"])
+        row["forward_ncc"] = M.ncc(fimg, S["images"][i], sm)
+        del fimg
     _lab_metrics(S["warped_labels"][i], S["atlas_seg"], "template_dice", row, per, ("template", i))
     trans = F.warp(S["atlas_seg"], inv, 0)
     _lab_metrics(trans, S["labels"][i], "transfer_dice", row, per, ("transfer", i))
@@ -351,7 +368,8 @@ def cmd_run(a) -> int:
         log.info("preloaded %d forward fields, %.0f s", n, time.time() - t0)
     S.clear()
     S.update(subs=subs, images=images, labels=labels, masks=masks, fields=src, spacing=sp,
-             labels_list=np.asarray(lab_list), hd95=a.hd95, lncc_window=a.lncc_window)
+             labels_list=np.asarray(lab_list), hd95=a.hd95, lncc_window=a.lncc_window,
+             forward_metrics=bool(getattr(a, "forward_metrics", False)))
     t_load = time.time() - t0
 
     # pass 1: warp everything into atlas space
@@ -469,6 +487,8 @@ def cmd_run(a) -> int:
                "pair_metrics": ({k: _summ([r.get(k) for r in prow]) for k in prow[0] if k not in ("moving", "fixed")}
                                 if prow else {}),
                "seconds": time.time() - t0, "timing_s": timing, "workers": a.workers}
+    if getattr(a, "forward_metrics", False):
+        summary["forward_metrics"] = dict(FORWARD_METRICS_RECORD, window=a.lncc_window)
     with open(os.path.join(a.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     _print_summary(summary)
@@ -525,6 +545,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--lncc-window", type=int, default=9)
     r.add_argument("--hd95", action="store_true", help="also HD95 per label (slow)")
+    r.add_argument("--forward-metrics", action="store_true",
+                   help="also forward_lncc / forward_ncc per subject: the atlas warped into subject i "
+                        "(inv_i) vs image_i inside the subject mask image > 0 (default off)")
     r.add_argument("--workers", type=int, default=1, help="forked worker processes (Linux)")
     r.add_argument("--field-cache", type=int, default=16, help="fields kept in memory per process")
     r.add_argument("--no-preload-fwd", dest="preload_fwd", action="store_false",

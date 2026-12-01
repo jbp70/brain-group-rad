@@ -23,7 +23,17 @@ explicit 'native' / 'fine' that differs logs a WARNING (an experiment: the casca
 other way). 'fine' builds the frozen stages with integration_grid 'current'; the runners then
 integrate every frozen SVF on the grid of the level that uses it and the outputs at 1 mm.
 ``knobs.integration_grid`` records {'checkpoint': native | current, 'used': native | fine}.
+
+Learned template (learned-template design 9.1): a config.json ``template`` record is validated
+(`models.template_config.TemplateConfig.from_record`; a bad record -> LoaderError). With head
+'h1' the `TemplateHead` is built from ``TemplateHeadConfig.from_record(record['head_config'])``
+with dtype replaced by 'float32' under a float32 policy (``--precision`` does not apply to the
+head; its constructor's zero call creates the variables), restored under the checkpoint key
+``template_head`` and exposed as ``LoadedModel.template = {'record', 'head', 'head_dtype':
+{'checkpoint', 'used': 'float32'}}`` (head / head_dtype None for a record without a head; the
+attribute is None without a record). `load_template_head` restores only the head (scripts).
 """
+import dataclasses
 import json
 import logging
 import os
@@ -65,12 +75,13 @@ class LoadedModel(object):
     model_cfg, knobs (dict), step, prefix, run_dir, config (the config.json dict),
     training_group_sizes {group_size, deform_group_size}, precision (dict), integration_grid
     ('native' | 'fine'; plan D5, the frozen stages' integration_grid must be 'native' / 'current'
-    to match). Tests construct it directly from built models; absent fields default from the model.
+    to match), template (None | {'record', 'head', 'head_dtype'}; learned-template design 9.1).
+    Tests construct it directly from built models; absent fields default from the model.
     """
 
     def __init__(self, level, model, frozen=None, model_cfg=None, knobs=None, step=None,
                  prefix=None, run_dir=None, config=None, training_group_sizes=None,
-                 precision=None, integration_grid="native"):
+                 precision=None, integration_grid="native", template=None):
         self.level = P.check_level(level)
         if model.level != self.level:
             raise ValueError("LoadedModel: model is level %d, expected %d" % (model.level, self.level))
@@ -108,6 +119,7 @@ class LoadedModel(object):
         self.config = config
         self.training_group_sizes = training_group_sizes
         self.precision = precision
+        self.template = template
 
     def stage_models(self):
         """{level: GroupRegLevelModel} of every cascade stage (frozen ones float32)."""
@@ -231,6 +243,60 @@ def _restore(prefix, model, extra):
         raise LoaderError("restore of %s failed: %s: %s" % (prefix, type(e).__name__, e))
 
 
+def _template_record(config, cfg_path):
+    """The validated config.json ``template`` record (dict) or None without one."""
+    from models.template_config import TemplateConfig
+    rec = config.get("template")
+    if rec is None:
+        return None
+    try:
+        TemplateConfig.from_record(rec)
+    except (TypeError, ValueError) as e:
+        raise LoaderError("%s: bad template record: %s" % (cfg_path, e))
+    return rec
+
+
+def _build_template_head(record, cfg_path):
+    """(TemplateHead built in float32, head_dtype record) of a record with head 'h1'."""
+    from models.precision import policy_scope
+    from models.template_config import TemplateHeadConfig
+    from models.template_head import TemplateHead
+    try:
+        hc = TemplateHeadConfig.from_record(record.get("head_config"))
+        used = dataclasses.replace(hc, dtype="float32")
+    except (TypeError, ValueError) as e:
+        raise LoaderError("%s: bad template head_config: %s" % (cfg_path, e))
+    with policy_scope("float32"):
+        head = TemplateHead(used)
+    return head, {"checkpoint": hc.dtype, "used": "float32"}
+
+
+def load_template_head(checkpoint_path):
+    """(TemplateHead, template record, checkpoint prefix): restore ONLY the template head of a run
+    checkpoint (scripts/template_loo.py). LoaderError when the run has no head or the restore
+    fails."""
+    import tensorflow as tf
+    from runtime import checkpoint as C
+    try:
+        prefix = os.path.abspath(C.resolve_checkpoint(checkpoint_path))
+    except ValueError as e:
+        raise LoaderError("checkpoint %s: %s" % (checkpoint_path, e))
+    cfg_path, config = _read_config(prefix)
+    rec = _template_record(config, cfg_path)
+    if rec is None or rec.get("head") != "h1":
+        raise LoaderError("%s: the run has no template head (template record %s)"
+                          % (cfg_path, "missing" if rec is None else "head %r" % (rec.get("head"),)))
+    head, _ = _build_template_head(rec, cfg_path)
+    try:
+        status = tf.train.Checkpoint(template_head=head).restore(prefix)
+        status.expect_partial()
+        status.assert_existing_objects_matched()
+    except (AssertionError, ValueError, tf.errors.NotFoundError,
+            tf.errors.InvalidArgumentError) as e:
+        raise LoaderError("restore of the template head from %s failed: %s: %s" % (prefix, type(e).__name__, e))
+    return head, rec, prefix
+
+
 def _check_fingerprints(level, config, frozen, cfg_path):
     from runtime import checkpoint as C
     rec = config.get("cascade") or {}
@@ -334,7 +400,15 @@ def load_model(checkpoint_path, branches, precision="checkpoint", device="gpu", 
         frozen = CS.FrozenStage.from_config(model_cfg, integration_grid=frozen_grid)
     elif level == 1:
         frozen = CS.FrozenChain.from_config(model_cfg, integration_grid=frozen_grid)
-    extra = {} if frozen is None else frozen.checkpoint_extra()
+    extra = {} if frozen is None else dict(frozen.checkpoint_extra())
+    template = None
+    trec = _template_record(config, cfg_path)
+    if trec is not None:
+        head, head_dtype = None, None
+        if trec.get("head") == "h1":
+            head, head_dtype = _build_template_head(trec, cfg_path)
+            extra["template_head"] = head
+        template = {"record": trec, "head": head, "head_dtype": head_dtype}
     _restore(prefix, model, extra)
     if frozen is not None:
         _check_fingerprints(level, config, frozen, cfg_path)
@@ -347,4 +421,5 @@ def load_model(checkpoint_path, branches, precision="checkpoint", device="gpu", 
                 level, prefix, step, prec["trainable"], list(frozen_levels_of(level)))
     return LoadedModel(level, model, frozen, model_cfg=model_cfg, knobs=knobs, step=step,
                        prefix=prefix, run_dir=os.path.dirname(cfg_path), config=config,
-                       training_group_sizes=sizes, precision=prec, integration_grid=used_grid)
+                       training_group_sizes=sizes, precision=prec, integration_grid=used_grid,
+                       template=template)

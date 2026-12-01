@@ -9,6 +9,16 @@ Exit codes (design 7): 0 ok; 2 invalid input / config / checkpoint / no GPU visi
 outputs (fields still written, no atlas; wins over 5); 4 check-streaming gate exceeded; 5 internal
 consistency check failed (files written); 1 unexpected error (traceback logged; GPU OOM names
 --chunk-l1 / --device cpu).
+
+``run --template`` (learned-template design 9): resolved by `inference.template.resolve_template`
+after the load (predict.json ``template``: requested, used, rule, reason). mean: today's
+`canonical.AtlasAccumulator` and files (byte-identical). jacw / learned: the writer feeds
+`evaluation.atlas_stats.JacobianAtlasAccumulator` with the canonical fields it writes (so the
+statistics are those of the TTA-averaged / re-centred fields); after the run one head pass
+(learned) and atlas.nii.gz (the selected template), atlas_seg.nii.gz (Jacobian-weighted vote),
+atlas_mean, atlas_seg_vote, atlas_jacw (+ atlas_learned, atlas_delta) and template_stats.npz
+(float32 sums S_wW, S_w, S_W, S_WW, S_l, S_c, n, m, s). A non-finite template -> exit 3, no atlas
+files (fields written).
 """
 import json
 import logging
@@ -44,7 +54,9 @@ PREDICT_KEYS = (
     "tta", "n_subjects", "subjects", "subject_dirs", "training_group_sizes", "mode", "device",
     "chunks", "grid", "store", "timing_s", "gpu_peak_mb", "nonfinite", "stats", "fp16_max_abs",
     "internal_check", "compress_level", "visible_devices", "convention", "outputs", "input_range",
-    "warnings", "levels", "tta_record", "recenter")
+    "warnings", "levels", "tta_record", "recenter", "template")
+# --template jacw / learned outputs (learned-template design 9.2); mean writes atlas + atlas_seg only.
+TEMPLATE_STATS = "template_stats.npz"
 TTA_SPREAD_CSV = "tta_spread.csv"
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 
@@ -549,7 +561,8 @@ def _new_record(args, configure_device):
                branches=args.branches, global_transform=GLOBAL_TRANSFORM, mode=getattr(args, "mode", None),
                tta=getattr(args, "tta", None), device=args.device, convention=dict(CONVENTION),
                compress_level=getattr(args, "compress_level", None), timing_s={}, warnings=[],
-               recenter={"rounds": int(getattr(args, "recenter", 0) or 0)})
+               recenter={"rounds": int(getattr(args, "recenter", 0) or 0)},
+               template={"requested": getattr(args, "template", "mean")})
     return rec
 
 
@@ -600,12 +613,94 @@ def _command_wrapper(body, args, configure_device, rec, path, kind):
     return code
 
 
+# ============================================================================ template (learned-template 9)
+def _setup_template(args, rec, loaded, plan, n):
+    """Resolve ``--template`` (inference.template.resolve_template) after the load; fills
+    rec['template'] used / rule (and the reason); PredictError(2) for a refused combination."""
+    from inference import template as TP
+    requested = getattr(args, "template", "mean")
+    trec = None if loaded.template is None else loaded.template["record"]
+    plan_full = tuple(plan.selected) == tuple(plan.ckpt_levels)
+    try:
+        used, rule, reason = TP.resolve_template(requested, args.branches, trec, plan_full, n)
+    except ValueError as e:
+        raise PredictError(CLI.EXIT_INPUT, str(e))
+    rec["template"].update(used=used, rule=rule, reason=reason)
+    if requested == "learned" and args.branches != "deform":
+        logger.warning("%s", TP.AFFINE_DEFORM_NOTE)
+    logger.info("template: %s (requested %s; %s)", used, requested, reason)
+    return used
+
+
+def _save_npz(path, arrays):
+    """Atomic uncompressed .npz (a temporary name in the same directory, then os.replace)."""
+    import numpy as np
+    tmp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(tmp, "wb") as f:
+            np.savez(f, **arrays)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _write_template(args, rec, acc, loaded, used, aff):
+    """Statistics (`JacobianAtlasAccumulator.finish`), head pass (learned), template files and
+    rec['template'] (design 9.2). Returns the written file names, or None (nothing written) when
+    the template has non-finite values."""
+    import numpy as np
+    from inference import canonical as CN
+    from inference import template as TP
+    trec = rec["template"]
+    timing = {}
+    t = time.time()
+    st = acc.finish()
+    timing["stats"] = time.time() - t
+    t = time.time()
+    head = loaded.template["head"] if used == "learned" else None
+    T, delta, m, s = TP.apply_head(head, st)
+    timing["head"] = time.time() - t
+    mask = st["mask"]
+    tpl = loaded.template
+    trec.update(head=None if (used != "learned" or tpl is None) else tpl["record"].get("head_config"),
+                head_dtype=None if (used != "learned" or tpl is None) else tpl["head_dtype"],
+                n=int(st["n"]), m=m, s=s,
+                delta_rms_rel=float(np.sqrt(np.mean(np.square(delta[mask] / s)))) if mask.any() else 0.0,
+                delta_max_abs=float(np.max(np.abs(delta))) if np.all(np.isfinite(delta)) else None,
+                support_voxels=int(np.count_nonzero(mask)), zero_weight_voxels=st["zero_weight_voxels"],
+                nonpositive_jacobian_voxels=st["nonpositive_jacobian_voxels"],
+                label_changed_frac_in_brain=st["label_changed_frac_in_brain"], timing_s=timing)
+    nf = _nonfinite(T)
+    if nf:
+        trec["nonfinite_values"] = nf
+        return None
+    t = time.time()
+    files = [("atlas.nii.gz", T), ("atlas_seg.nii.gz", st["wvote"]), ("atlas_mean.nii.gz", st["mean"]),
+             ("atlas_seg_vote.nii.gz", st["vote"]), ("atlas_jacw.nii.gz", st["A_J"])]
+    if used == "learned":
+        files += [("atlas_learned.nii.gz", T), ("atlas_delta.nii.gz", delta)]
+    for name, arr in files:
+        CN.write_nifti(os.path.join(args.out, name), arr, aff)
+    arrays = dict(st["sums"])
+    arrays.update(n=np.asarray(st["n"], np.int64), m=np.asarray(m, np.float32), s=np.asarray(s, np.float32))
+    _save_npz(os.path.join(args.out, TEMPLATE_STATS), arrays)
+    timing["write"] = time.time() - t
+    logger.info("template %s: n %d, m %.4g, s %.4g, delta rms rel %.4g, max %.4g, support %d voxels, "
+                "zero-weight %d, J <= 0 %d voxels, weighted vote changes %.3f %% of brain voxels",
+                used, trec["n"], m, s, trec["delta_rms_rel"], trec["delta_max_abs"], trec["support_voxels"],
+                trec["zero_weight_voxels"], trec["nonpositive_jacobian_voxels"],
+                100.0 * trec["label_changed_frac_in_brain"])
+    return [name for name, _ in files] + [TEMPLATE_STATS]
+
+
 # ============================================================================ run
 class _Writer(object):
     """Per-chunk sink of `run`: canonical fields on the device, internal check of the first K
     subjects, moved image / warped labels (evaluator warps), NIfTI files, atlas sums."""
 
-    def __init__(self, args, subs, images, labels, aff, shape, spacing, k_check, recenter=None):
+    def __init__(self, args, subs, images, labels, aff, shape, spacing, k_check, recenter=None,
+                 template_mode="mean"):
         from evaluation import fields as F
         from inference import canonical as CN
         self.CN = CN
@@ -615,7 +710,14 @@ class _Writer(object):
         self.subs, self.images, self.labels = subs, images, labels
         self.aff, self.shape, self.spacing = aff, tuple(shape), tuple(spacing)
         self.k_check = int(k_check)
-        self.atlas = CN.AtlasAccumulator(len(subs), shape, labels.dtype)
+        # --template mean: today's accumulator (byte-identical atlas files); jacw / learned: the
+        # Jacobian-weighted statistics of the written (TTA-averaged / re-centred) fields.
+        self.template_mode = template_mode
+        if template_mode == "mean":
+            self.atlas = CN.AtlasAccumulator(len(subs), shape, labels.dtype)
+        else:
+            from evaluation import atlas_stats as AS
+            self.atlas = AS.JacobianAtlasAccumulator(len(subs), shape, labels.dtype)
         self.nonfinite = {}
         self.checks = {}
         self.outputs = []
@@ -645,7 +747,10 @@ class _Writer(object):
             CN.write_nifti(os.path.join(self.args.out, fname), arr, self.aff)
             self.outputs.append(fname)
         del fwd_mm, inv_mm
-        self.atlas.add(i, moved, wl)
+        if self.template_mode == "mean":
+            self.atlas.add(i, moved, wl)
+        else:
+            self.atlas.add(i, moved, wl, fwd)
         return moved, counts
 
     def emit_corrected(self, i, fwd, inv):
@@ -726,6 +831,7 @@ def _run_predict(args, configure_device, rec):
                pipeline=_pipeline(args.branches, loaded.levels, plan))
     if tta_cfg is not None:
         rec["pipeline"] += " with 8-flip TTA at levels %s" % ",".join(str(lv) for lv in tta_cfg.levels)
+    template_used = _setup_template(args, rec, loaded, plan, n)
     store = None
     if args.mode == "streamed":
         tdt = "float16" if loaded.precision["trainable"] == "mixed_float16" else "float32"
@@ -754,7 +860,8 @@ def _run_predict(args, configure_device, rec):
                             "psi = exp(-w)" % rounds)
         logger.info("re-centering: %d round(s) after the model pass; original fields kept in %s (~%.1f GB)",
                     rounds, recenterer.dir, n * 2 * 4 * 3 * float(shape[0] * shape[1] * shape[2]) / 1e9)
-    writer = _Writer(args, subs, images, labels, aff, shape, spacing, k_check, recenter=recenterer)
+    writer = _Writer(args, subs, images, labels, aff, shape, spacing, k_check, recenter=recenterer,
+                     template_mode=template_used)
     logger.info("run: %d subjects, branches %s, mode %s, level-%d checkpoint step %s, trainable %s",
                 n, args.branches, args.mode, loaded.level, loaded.step, loaded.precision["trainable"])
     t = time.time()
@@ -812,12 +919,25 @@ def _run_predict(args, configure_device, rec):
     tta_csv = _tta_finish(rec, summary, args, subs)
     if tta_csv is not None:
         outputs.append(tta_csv)
-    if total_nf == 0:
+    if total_nf == 0 and template_used == "mean":
         t = time.time()
         with CN.compress_level(args.compress_level):
             writer.atlas.write(args.out, aff)
         timing["atlas"] = time.time() - t
         outputs += ["atlas.nii.gz", "atlas_seg.nii.gz"]
+    elif total_nf == 0:
+        t = time.time()
+        with CN.compress_level(args.compress_level):
+            written = _write_template(args, rec, writer.atlas, loaded, template_used, aff)
+        timing["atlas"] = time.time() - t
+        if written is None:                     # non-finite template: no atlas files
+            rec["outputs"] = outputs + ["predict.json"]
+            rec["status"] = "nonfinite"
+            rec["message"] = ("non-finite %s template (%d values); atlas files not written (fields are written)"
+                              % (template_used, rec["template"]["nonfinite_values"]))
+            logger.error("%s", rec["message"])
+            return CLI.EXIT_NONFINITE
+        outputs += written
     rec["outputs"] = outputs + ["predict.json"]
     if total_nf:
         rec["status"] = "nonfinite"

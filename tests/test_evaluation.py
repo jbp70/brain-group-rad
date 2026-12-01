@@ -273,6 +273,52 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn("RESULT: use  --components yxz --signs -++ --units mm --swap-roles", text)
 
+    def test_forward_metrics(self):
+        """--forward-metrics (learned-template design 10, test 11): the atlas warped into subject i
+        with inv_i vs image_i in image_i > 0. Exact fields (I_i = A o inv_i) -> ~1; identity
+        fields with atlas = subject 0's image -> ~1 for subject 0; without the flag the summary
+        keys and per_subject.csv columns are unchanged."""
+        conv = ["--fwd", self.flags[3], "--inv", self.flags[5], "--components", "zyx", "--signs", "+-+",
+                "--atlas", os.path.join(self.fdir, "atlas.nii.gz"), "--pairs", "none"]
+        off, _ = self._run("res_fwd_off", "--method", "m", *conv)
+        on, _ = self._run("res_fwd_on", "--method", "m", "--forward-metrics", "--workers", "2", *conv)
+        self.assertNotIn("forward_metrics", off)
+        self.assertEqual(sorted(set(on) - set(off)), ["forward_metrics"])
+        self.assertEqual(on["forward_metrics"]["mask"], "image > 0")
+        self.assertEqual(on["forward_metrics"]["window"], 9)
+        self.assertIn("ncc_roi", on["forward_metrics"]["note"])
+        self.assertEqual(sorted(set(on["subject_metrics"]) - set(off["subject_metrics"])),
+                         ["forward_lncc", "forward_ncc"])
+        self.assertFalse(any(k.startswith("forward") for k in off["subject_metrics"]))
+        self.assertGreater(on["subject_metrics"]["forward_ncc"]["min"], 0.999)
+        # LNCC(I, I) < 1 in flat windows (eps 1e-5 in the denominator), so the exact forward fit
+        # equals the self-LNCC of the subject image (the metric's maximum), not 1
+        imgs = {"SUBJ-%d" % i: nib.load(os.path.join(self.proc, "SUBJ-%d_T1w" % i, "image.nii.gz")).get_fdata()
+                .astype(np.float32) for i in range(4)}
+        self_lncc = {k: M.lncc(v, v, v > 0, 9) for k, v in imgs.items()}
+        with open(os.path.join(self.tmp, "res_fwd_on", "per_subject.csv")) as f:
+            rows_on = {r["subject"]: r for r in csv.DictReader(f)}
+        for k, v in self_lncc.items():
+            self.assertAlmostEqual(float(rows_on[k]["forward_lncc"]), v, places=6)
+            self.assertGreater(v, 0.9)
+        for k in off["subject_metrics"]:                      # the other metrics are unchanged
+            self.assertEqual(on["subject_metrics"][k], off["subject_metrics"][k], k)
+        with open(os.path.join(self.tmp, "res_fwd_off", "per_subject.csv")) as f:
+            cols_off = next(csv.reader(f))
+        with open(os.path.join(self.tmp, "res_fwd_on", "per_subject.csv")) as f:
+            cols_on = next(csv.reader(f))
+        self.assertNotIn("forward_lncc", cols_off)
+        self.assertEqual([c for c in cols_on if c not in cols_off], ["forward_lncc", "forward_ncc"])
+        img0 = os.path.join(self.proc, "SUBJ-0_T1w", "image.nii.gz")
+        ident, _ = self._run("res_fwd_ident", "--method", "identity", "--identity", "--atlas", img0,
+                             "--pairs", "none", "--forward-metrics")
+        with open(os.path.join(self.tmp, "res_fwd_ident", "per_subject.csv")) as f:
+            rows = {r["subject"]: r for r in csv.DictReader(f)}
+        self.assertAlmostEqual(float(rows["SUBJ-0"]["forward_lncc"]), self_lncc["SUBJ-0"], places=6)
+        self.assertGreater(float(rows["SUBJ-0"]["forward_ncc"]), 0.999)
+        self.assertLess(float(rows["SUBJ-1"]["forward_lncc"]), self_lncc["SUBJ-1"] - 1e-3)
+        self.assertLess(float(rows["SUBJ-1"]["forward_ncc"]), 0.99)
+
 
 if __name__ == "__main__":
     unittest.main()
