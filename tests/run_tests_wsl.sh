@@ -21,7 +21,7 @@ cd "$REPO"
 source ~/miniconda3/etc/profile.d/conda.sh
 export PYTHONDONTWRITEBYTECODE=1
 
-PYFILES="models/*.py data_loading/*.py runtime/*.py main.py tests/*.py tests/gpu/*.py scripts/memory_model.py scripts/step_times_from_metrics.py slurm/sweep_level4.py scripts/summarize_runs.py scripts/collect_memory_runs.py scripts/synth_preview.py scripts/compare_synth_eval.py scripts/compare_tta.py predict.py eval_synth.py inference/*.py evaluation/*.py"
+PYFILES="models/*.py data_loading/*.py runtime/*.py main.py tests/*.py tests/gpu/*.py scripts/memory_model.py scripts/step_times_from_metrics.py slurm/sweep_level4.py scripts/summarize_runs.py scripts/collect_memory_runs.py scripts/synth_preview.py scripts/compare_synth_eval.py scripts/compare_tta.py scripts/compare_checkpoint_parts.py predict.py eval_synth.py inference/*.py evaluation/*.py"
 # Login-node helpers (retrain-prereqs design 7.4): Python 3.6 syntax, stdlib only.
 PY36FILES="slurm/sweep_level4.py scripts/summarize_runs.py"
 status=0

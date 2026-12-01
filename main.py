@@ -332,6 +332,7 @@ def main(argv=None):
         if init_info["source_config"]:
             init_info["source_config"] = os.path.abspath(init_info["source_config"])
     frozen, cascade_rec, skip_changed = None, None, None
+    l1_bn = None                                 # --level1-init: inherited bn_recalibration record
     if cascade_on:
         from models.cascade import FrozenChain, FrozenStage
         chain = level == 1                       # milestone 9 phase 2: frozen 4 -> 2 chain
@@ -352,6 +353,10 @@ def main(argv=None):
                 raise SystemExit("main.py: --cascade-from %s: %s" % (args.cascade_from, e))
             model.copy_weights_from(frozen.source_model)
             init_info = C.cascade_init_record(model, src_info)
+            if args.level1_init is not None:
+                # learned-template design 6.1: restore the finished level-1 run on top (fresh run only).
+                l1_bn = _apply_level1_init(C, args.level1_init, model, model_cfg, frozen, frozen_grid,
+                                           init_info, quiet=args.quiet)
             s_rel4 = s_rel2 = None
             if not args.overfit_one_group:
                 # Real data: level-4 / level-2 S (template_mask_{4,2}.npy) vs this run's level-1 S.
@@ -412,6 +417,8 @@ def main(argv=None):
     if args.val_png:
         train_cfg.val_png_dir = os.path.join(paths["root"], "val_png")
     logger = RunLogger(paths, backend=args.log_backend, tensorboard=True, quiet=args.quiet)
+    if l1_bn is not None and l1_bn["freeze"]:
+        model.set_bn_stats_frozen(True)          # inherited freeze, before the steps are traced
     trainer = Trainer(model, optimizer, sources, S, train_cfg, logger=logger, val_sets=val_sets,
                       controls=controls, cascade=frozen)
     # Deform + linear: a second best file on the deform metric (ckpt/best keeps the linear rule).
@@ -440,9 +447,12 @@ def main(argv=None):
         config_extra["synth"] = dataclasses.asdict(synth_cfg)
     # Retrain-prereqs design 2.2: optimizer record (sgdw / adamw only; always rebuilt from the
     # current flags, so it describes the latest segment of a resumed run).
-    opt_rec = _optimizer_record(args, optimizer, model.trainable_variables)
+    opt_rec = _optimizer_record(args, optimizer, trainer.train_variables)
     if opt_rec is not None:
         config_extra["optimizer"] = opt_rec
+    if l1_bn is not None:
+        # Fresh --level1-init run: the source's BN state (a resume re-applies the freeze from it).
+        config_extra["bn_recalibration"] = l1_bn
     if cascade_on:
         if cascade_resume:
             # Design section 9 steps 3-6: restored, fingerprint checked, BN freeze re-applied
@@ -660,6 +670,37 @@ def _load_cascade_source(C, path, model_cfg, level=2):
         raise SystemExit("main.py: " + msg if msg.startswith("--cascade-from")
                          else "main.py: --cascade-from %s: %s" % (path, msg))
     return prefix, src_cfg, info
+
+
+def _apply_level1_init(C, path, model, model_cfg, frozen, frozen_grid, init_info, quiet=True):
+    """--level1-init on a fresh level-1 cascade run (learned-template design 6.1), after the
+    level-2 weights were copied: check the level-1 source (`C.load_level1_init`) and its recorded
+    frozen-stage fingerprints against `frozen` (the --cascade-from chain), restore the model
+    strictly, add the ``level1_init`` sub-record to `init_info` (in place). Returns the run's
+    ``bn_recalibration`` record {'inherited_from', 'freeze', 'batches': 0}. Problems ->
+    SystemExit 'main.py: --level1-init <path>: <reason>'."""
+    import tensorflow as tf
+    try:
+        prefix, _, info = C.load_level1_init(path, model_cfg, frozen_grid)
+    except ValueError as e:
+        raise SystemExit("main.py: --level1-init %s: %s" % (path, e))
+    for lv in (4, 2):
+        if not C.fingerprints_match(info["stage_fingerprints"][lv], frozen.fingerprints[lv]):
+            raise SystemExit("main.py: --level1-init %s: the --cascade-from chain is not the chain the "
+                             "level-1 source was trained on (level %d: source %s, chain %s)"
+                             % (path, lv, info["stage_fingerprints"][lv], frozen.fingerprints[lv]))
+    try:
+        C.restore_model_strict(model, prefix)
+    except (AssertionError, ValueError, tf.errors.OpError) as e:
+        raise SystemExit("main.py: --level1-init %s: strict restore of the level-1 model from %s failed: "
+                         "%s: %s" % (path, prefix, type(e).__name__, e))
+    init_info["level1_init"] = {"checkpoint": info["checkpoint"], "source_config": info["source_config"],
+                                "source_step": int(info["source_step"]), "fingerprints_checked": True,
+                                "restored_vars": len(model.weights)}
+    if not quiet:
+        print("level1 init: %s (step %d), fingerprints checked, BN freeze %s"
+              % (prefix, int(info["source_step"]), info["bn_freeze"]))
+    return {"inherited_from": info["source_config"], "freeze": bool(info["bn_freeze"]), "batches": 0}
 
 
 def _saved_cascade_config(path):

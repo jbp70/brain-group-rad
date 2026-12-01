@@ -39,6 +39,11 @@ Pattern from the rigid project's ``runtime/args.py`` (argparse + ``str2bool``). 
   milestone 9 phase 2 design §4.1).
   --frozen-integration-grid None (= inherit; `.agents/tasks/fine-grid-integration/plan.md` D4,
   `resolve_frozen_integration_grid`): 'native' (today) | 'current' (needs --cascade-from).
+* level-1 fine-tune (learned-template design 6.1 / 6.2 / 11): --level1-init None (off) restores a
+  finished level-1 run on top of the --cascade-from level-2 chain (needs --level 1, --cascade-from,
+  --bn-recal-batches 0); --train-parts all (default, today) | deform | template_head selects the
+  variables the deform step trains (non-'all' needs --level 1, --cascade-from, --level1-init and a
+  deform-only --task-ratio; template_head also no deform stage skip with p > 0).
 * memory knobs (milestone 9, `.agents/tasks/milestone-9/design-m9-phase1.md` §3): --lean-sampler
   false, --lean-losses false, --split-group-conv false, --gradient-checkpointing none ('full'
   added). None is a ModelConfig field; with the defaults levels 4 and 2 are bit-identical.
@@ -121,6 +126,8 @@ DEFORM_BEST_METRIC = "val_deform/pair_dice_loss"
 ALL_TASKS = ("rigid", "affine", "deform")
 # Frozen-stage integration grids (same values as models.cascade.INTEGRATION_GRIDS; args stays TF-free).
 FROZEN_INTEGRATION_GRIDS = ("native", "current")
+# --train-parts values (learned-template design 6.2; runtime.run.Trainer imports this tuple).
+TRAIN_PARTS = ("all", "deform", "template_head")
 _MC = ModelConfig()
 
 
@@ -590,6 +597,19 @@ def build_parser():
                    "CASCADE run's checkpoint; its level-2 model and its stored frozen level-4 "
                    "stage form a frozen 4 -> 2 chain in front of the trainable level-1 model "
                    "(a verbatim copy of the level-2 weights)")
+    g.add_argument("--level1-init", default=None, metavar="PATH",
+                   help="level-1 fine-tune (learned-template design 6.1): after the --cascade-from "
+                   "level-2 chain is built and copied, restore the level-1 model strictly from this "
+                   "finished LEVEL-1 run's checkpoint (prefix, or a ckpt/last / ckpt/best directory); "
+                   "its recorded frozen-stage fingerprints must match the chain, its BN freeze is "
+                   "inherited. Fresh optimizer, step 0. Needs --level 1, --cascade-from and "
+                   "--bn-recal-batches 0; not read on a resume. Default: off")
+    g.add_argument("--train-parts", default="all", choices=list(TRAIN_PARTS),
+                   help="variables the deform step trains (learned-template design 6.2): 'all' "
+                   "(default, every trainable variable, today); 'deform' = the deform decoder only "
+                   "(encoder, linear decoder and BN statistics stay bitwise unchanged); "
+                   "'template_head' = the template head only. Non-'all' needs --level 1, "
+                   "--cascade-from, --level1-init and a deform-only --task-ratio")
     g.add_argument("--cascade-skip-prob", type=float, default=0.0,
                    help="level skipping: probability per step (= per group) that the frozen stage "
                    "is skipped (A_prev = I, U = 0) in training; at level 1 the LAST frozen stage "
@@ -847,6 +867,33 @@ def parse_args(argv=None):
             parser.error("--bn-recal-batches > 0 needs --norm batch, got --norm %s" % args.norm)
         if args.dry_run:
             parser.error("--bn-recal-batches > 0 cannot be combined with --dry-run")
+    # Level-1 fine-tune (learned-template design 6.1 / 6.2 / 11). The source checks (level,
+    # ModelConfig, grid, fingerprints, BN record) are in main.py (fresh runs only).
+    if args.level1_init is not None:
+        if args.level != 1:
+            parser.error("--level1-init needs --level 1, got --level %d" % args.level)
+        if not cascade:
+            parser.error("--level1-init needs --cascade-from (the level-2 chain the level-1 source "
+                         "was trained on)")
+        if k_recal != 0:
+            parser.error("--level1-init needs --bn-recal-batches 0 (the BN statistics and their "
+                         "freeze are inherited from the level-1 source), got %d" % k_recal)
+    if args.train_parts != "all":
+        tp = "--train-parts %s" % args.train_parts
+        if args.level != 1:
+            parser.error("%s needs --level 1, got --level %d" % (tp, args.level))
+        if not cascade:
+            parser.error("%s needs --cascade-from" % tp)
+        if args.level1_init is None:
+            parser.error("%s needs --level1-init (also on a resume: the path is not read then)" % tp)
+        if list(args.task_ratio_parsed) != [DEFORM_TASK]:
+            parser.error("%s needs a deform-only --task-ratio (e.g. deform:1), got %s"
+                         % (tp, args.task_ratio))
+        if args.train_parts == "template_head":
+            pd = args.cascade_skip_stage_parsed.get(DEFORM_TASK, {})
+            if any(float(p) > 0 for p in pd.values()):
+                parser.error("%s needs no deform stage skip with p > 0 (--cascade-skip-deform %s)"
+                             % (tp, args.cascade_skip_deform))
     if not (0.0 < args.p_pair <= 1.0):
         parser.error("--p-pair must be in (0, 1], got %r" % args.p_pair)
     if not (0.0 < args.p_pdice <= 1.0):
@@ -1043,7 +1090,8 @@ def train_config_from_args(args):
                        pair_recompute=bool(args.pair_recompute),
                        task_start_steps=dict(getattr(args, "task_start_steps_parsed", {})),
                        task_start_ramp_steps=int(getattr(args, "task_start_ramp_steps", 0)),
-                       synth=synth_config_from_args(args))
+                       synth=synth_config_from_args(args),
+                       train_parts=getattr(args, "train_parts", "all"))
 
 
 def synth_config_from_args(args):

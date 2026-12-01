@@ -127,6 +127,22 @@
 #   feed the frozen level-2 model inputs it never saw). current = the frozen level-4 SVF is
 #   integrated at 2 mm for the level-2 pre-warp, and both frozen SVFs are integrated and composed at
 #   1 mm; native = today's behaviour. The value is printed in the 'frozen integration grid' line.
+#
+# Level-1 fine-tune (learned-template design .agents/tasks/learned-template/design.md 4.5, 6.1, 6.2;
+# default off: without the two variables the MAIN / CHECK lines and the exit logic are unchanged).
+#   LEVEL1_INIT (default empty) -> --level1-init $LEVEL1_INIT: a finished level-1 run's ckpt/last
+#     (directory or prefix; same fresh-run guard as CASCADE_FROM, skipped on a resume) restored on
+#     top of the CASCADE_FROM chain (its level-2 source; main.py checks the frozen-stage
+#     fingerprints) with the source's BN freeze inherited; needs BN_RECAL_BATCHES=0.
+#   TRAIN_PARTS (all | deform | template_head, default all) -> --train-parts $TRAIN_PARTS when not
+#     all; needs LEVEL1_INIT and a deform-only TASK_RATIO. Both flags go into INIT_ARGS, just before
+#     EXTRA_ARGS. With TRAIN_PARTS != all, scripts/compare_checkpoint_parts.py runs after the checker
+#     (CPU, in the container): encoder, linear decoder, centering and every BN statistic of
+#     ckpt/last must equal LEVEL1_INIT bitwise (+ the deform decoder for template_head) ->
+#     $RESULTS/$RUN_NAME/parts_check.json. Exit code: main.py's if non-zero, else the checker's if
+#     non-zero, else the parts check's. Template flags go through EXTRA_ARGS.
+#   Fine-tune recipe (design 4.5; R = $PROJ/results, DATA npy_v3):
+#     RUN_NAME=r1_v3_gB_lt_v0 DATA=$PROJ/data/npy_v3 CASCADE_FROM=$R/r2_v3_gB/ckpt/last LEVEL1_INIT=$R/r1_v3_gB/ckpt/last TRAIN_PARTS=deform TASK_RATIO=deform:1 BN_RECAL_BATCHES=0 STEPS=3000 WARMUP=200 LR=1e-4 WD=1e-1 EXTRA_ARGS="--group-config B --lambda-smooth 15" sbatch --job-name=lt_v0 --time=30:00:00 --mem=128G slurm/r_level1.sh
 set -euo pipefail
 
 PROJ="${PROJ:-/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg}"
@@ -174,6 +190,8 @@ VAL_GROUP_SIZE="${VAL_GROUP_SIZE:-}"
 PROJECT_STEPS="${PROJECT_STEPS:-$STEPS}"
 PROJECT_VAL_EVERY="${PROJECT_VAL_EVERY:-$VAL_EVERY}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+LEVEL1_INIT="${LEVEL1_INIT:-}"
+TRAIN_PARTS="${TRAIN_PARTS:-all}"
 BGR_DRY_RUN="${BGR_DRY_RUN:-}"
 
 die() { echo "ERROR: $*" >&2; exit 2; }
@@ -245,6 +263,22 @@ if [ ! -f "$RESULTS/$RUN_NAME/ckpt/last/checkpoint" ]; then
     if [ ! -d "$CASCADE_FROM" ] && [ ! -f "$CASCADE_FROM.index" ]; then
         die "CASCADE_FROM $CASCADE_FROM is neither a checkpoint directory nor a prefix"
     fi
+fi
+# Level-1 fine-tune (learned-template design 6.1 / 6.2; empty / all = no flag, today's lines).
+need_choice TRAIN_PARTS "$TRAIN_PARTS" all deform template_head
+INIT_ARGS=""
+if [ -n "$LEVEL1_INIT" ]; then
+    [ "$BN_RECAL_BATCHES" -eq 0 ] || die "LEVEL1_INIT needs BN_RECAL_BATCHES=0 (the BN state is inherited from the level-1 source), got '$BN_RECAL_BATCHES'"
+    if [ ! -f "$RESULTS/$RUN_NAME/ckpt/last/checkpoint" ]; then
+        if [ ! -d "$LEVEL1_INIT" ] && [ ! -f "$LEVEL1_INIT.index" ]; then
+            die "LEVEL1_INIT $LEVEL1_INIT is neither a checkpoint directory nor a prefix"
+        fi
+    fi
+    INIT_ARGS="--level1-init $LEVEL1_INIT"
+fi
+if [ "$TRAIN_PARTS" != all ]; then
+    [ -n "$LEVEL1_INIT" ] || die "TRAIN_PARTS=$TRAIN_PARTS needs LEVEL1_INIT (the level-1 run to fine-tune; also on a resume)"
+    INIT_ARGS="$INIT_ARGS --train-parts $TRAIN_PARTS"
 fi
 MEM_ARGS=""
 if [ "$TF_MEM_LIMIT_MB" -gt 0 ]; then MEM_ARGS="--gpu-memory-limit-mb $TF_MEM_LIMIT_MB"; fi
@@ -373,7 +407,7 @@ MAIN=(main.py --data "$DATA" --results "$RESULTS" --run-name "$RUN_NAME" --level
       --cascade-skip-linear "$SKIP_LINEAR" --cascade-skip-deform "$SKIP_DEFORM" $LIN_ARGS
       --val-pair-chunk "$VAL_PAIR_CHUNK" --val-png true
       --num-threads "${SLURM_CPUS_PER_TASK:-3}" --log-every 25 --log-backend jsonl
-      $VAL_ARGS $DEFORM_ARGS $MEM_ARGS $WIDTH_ARGS $MITIG_ARGS $SYNTH_ARGS $GRID_ARGS $EXTRA_ARGS)
+      $VAL_ARGS $DEFORM_ARGS $MEM_ARGS $WIDTH_ARGS $MITIG_ARGS $SYNTH_ARGS $GRID_ARGS $INIT_ARGS $EXTRA_ARGS)
 # AMP: the dynamic loss scale overflows a few times early on (m9 smoke: 8 of 200), hence 0.06.
 # Per task: FAIL if > 5 % of a task's steps in any 500-step window after step 100 are non-finite.
 # shellcheck disable=SC2206
@@ -382,10 +416,17 @@ CHECK=(tests/gpu/check_mixed_run.py "$RESULTS/$RUN_NAME" --tasks "$TASKS" --step
        --memory-budget-mb 36864
        --project-steps "$PROJECT_STEPS" --project-val-every "$PROJECT_VAL_EVERY" --expect-enc-grad true
        $BALANCE_CHECK $LEVEL_CHECK_ARGS $SYNTH_CHECK)
+# Parts check (TRAIN_PARTS != all): frozen parts of ckpt/last bitwise equal to LEVEL1_INIT.
+PARTS=()
+if [ "$TRAIN_PARTS" != all ]; then
+    PARTS=(scripts/compare_checkpoint_parts.py --run "$RESULTS/$RUN_NAME" --ref "$LEVEL1_INIT"
+           --out "$RESULTS/$RUN_NAME/parts_check.json")
+fi
 
 if [ "$BGR_DRY_RUN" = "1" ]; then
     echo "MAIN: python ${MAIN[*]}"
     echo "CHECK: python ${CHECK[*]}"
+    if [ "${#PARTS[@]}" -gt 0 ]; then echo "PARTS: python ${PARTS[*]}"; fi
     if [ "$GPU_POLL" = true ]; then echo "POLL: ${POLL_CMD[*]} > $RESULTS/$RUN_NAME/gpu_poll.csv"; fi
     exit 0
 fi
@@ -442,4 +483,14 @@ crc=0
 singularity exec -B /autofs -B /cluster -B /space "$SIF" \
     python "${CHECK[@]}" </dev/null || crc=$?
 echo "finished check_mixed_run exit code $crc $(date -Is)"
-exit "$crc"
+if [ "${#PARTS[@]}" -eq 0 ]; then
+    exit "$crc"
+fi
+prc=0
+singularity exec -B /autofs -B /cluster -B /space "$SIF" \
+    python "${PARTS[@]}" </dev/null || prc=$?
+echo "finished compare_checkpoint_parts exit code $prc $(date -Is)"
+if [ "$crc" -ne 0 ]; then
+    exit "$crc"
+fi
+exit "$prc"

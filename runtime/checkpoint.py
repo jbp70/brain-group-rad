@@ -29,6 +29,10 @@ Level cascade (--cascade-from, milestone 8, design §2.2 / §9): `load_cascade_s
 checks the level-4 source, `check_cascade_config` requires identical ModelConfigs (seed aside),
 `cascade_init_record` is the run's ``init_weights`` record and `weight_fingerprint` identifies
 the frozen stage's weights in config.json (checked after every resume).
+
+Level-1 fine-tune (--level1-init, learned-template design 6.1): `load_level1_init` checks a
+finished level-1 run (level, cascade stages, ModelConfig, frozen grid, BN record);
+`restore_model_strict` restores its model variables.
 """
 import json
 import os
@@ -151,10 +155,15 @@ SHARED_PARTS = ("encoder", "linear_decoder", "centering")
 DEFORM_PART = "deform_decoder"
 
 
-def _strict_restore(model, prefix):
+def restore_model_strict(model, prefix):
+    """Restore every variable of `model` from the run checkpoint `prefix` (key ``model``); the
+    optimizer, step, ... are not loaded. AssertionError if a model variable is missing."""
     status = tf.train.Checkpoint(model=model).restore(prefix)
     status.expect_partial()                       # the optimizer, step, ... are not loaded
     status.assert_existing_objects_matched()
+
+
+_strict_restore = restore_model_strict
 
 
 def _checkpoint_step(prefix):
@@ -246,6 +255,60 @@ def check_cascade_config(model_config, src_cfg):
                          "cascade needs identical model flags"
                          % (diff, ", ".join("%s: source %r, this run %r" % (k, theirs.get(k), mine.get(k))
                                             for k in diff)))
+
+
+def load_level1_init(path, model_config, frozen_grid):
+    """--level1-init (learned-template design 6.1): (prefix, saved config.json dict, info) of a
+    finished level-1 cascade run to restore on top of this run's --cascade-from chain.
+
+    ValueError with the reason when: `path` does not resolve (`resolve_checkpoint`), the run's
+    config.json is missing, its ``args.level`` is not 1, it has no ``cascade`` record with
+    ``stages`` for levels 4 and 2, its ModelConfig differs (`check_cascade_config`, seed
+    excepted), its ``cascade.frozen_integration_grid`` (missing = 'native') is not `frozen_grid`,
+    or it has no ``bn_recalibration`` record with a boolean ``freeze``. info: ``checkpoint``
+    (absolute prefix), ``source_config`` (absolute path), ``source_step`` (global step in the
+    checkpoint), ``stage_fingerprints`` {4: ..., 2: ...} (the saved cascade.stages fingerprints)
+    and ``bn_freeze`` (bool)."""
+    try:
+        prefix = os.path.abspath(resolve_checkpoint(path))
+    except ValueError:
+        raise ValueError("neither a checkpoint prefix (no %s.index) nor a directory holding a "
+                         "checkpoint" % path)
+    cfg_path = source_config_path(prefix)
+    if cfg_path is None:
+        raise ValueError("no config.json of the source run next to the checkpoint (expected "
+                         "<run>/config.json for <run>/ckpt/<kind>/<name>)")
+    with open(cfg_path) as f:
+        saved = json.load(f)
+    saved_level = (saved.get("args") or {}).get("level")
+    if saved_level is None or int(saved_level) != 1:
+        raise ValueError("the source run %s is level %s; --level1-init needs a level-1 run"
+                         % (cfg_path, saved_level))
+    cas = saved.get("cascade")
+    stages = cas.get("stages") if isinstance(cas, dict) else None
+    by_level = {}
+    for st in stages or []:
+        if isinstance(st, dict) and "level" in st:
+            by_level[int(st["level"])] = st.get("fingerprint")
+    if sorted(by_level) != [2, 4]:
+        raise ValueError("the source run %s has no cascade record with stages for levels 4 and 2 (not a "
+                         "level-1 cascade run)" % cfg_path)
+    try:
+        check_cascade_config(model_config, ModelConfig.from_dict(saved["model_config"]))
+    except ValueError as e:
+        raise ValueError(str(e).replace("--cascade-from: ", "", 1).replace(
+            "the source run", "the level-1 source run %s" % cfg_path, 1))
+    grid = cas.get("frozen_integration_grid") or "native"
+    if grid != frozen_grid:
+        raise ValueError("the level-1 source %s was trained with frozen integration grid %r, this run "
+                         "resolves %r" % (cfg_path, grid, frozen_grid))
+    bn = saved.get("bn_recalibration")
+    if not isinstance(bn, dict) or not isinstance(bn.get("freeze"), bool):
+        raise ValueError("no bn_recalibration record: the BN statistics state is unknown (%s)" % cfg_path)
+    info = {"checkpoint": prefix, "source_config": os.path.abspath(cfg_path),
+            "source_step": _checkpoint_step(prefix),
+            "stage_fingerprints": {4: by_level[4], 2: by_level[2]}, "bn_freeze": bool(bn["freeze"])}
+    return prefix, saved, info
 
 
 def weight_fingerprint(model):

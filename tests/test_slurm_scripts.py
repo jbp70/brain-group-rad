@@ -46,7 +46,7 @@ RECIPE_ENV = ("GRAD_BALANCE", "BN_RECAL_BATCHES", "BN_RECAL_FREEZE", "SKIP_PROB"
               "NORM", "GROUP_CONFIG", "DEFORM_START", "DEFORM_RAMP", "CURRICULUM", "CURRICULUM_RAMP", "G_START",
               "G_RAMP", "G_ROT", "G_TRANS", "LR", "WD", "OPTIMIZER", "TASK_RATIO", "MAX_PAIRS", "LOWRES_METHOD",
               "VAL_GROUP_SIZE", "GPU_POLL", "MIN_TASK_STEPS", "PROJECT_STEPS", "PROJECT_VAL_EVERY",
-              "DEFORM_WARMUP_STEP")
+              "DEFORM_WARMUP_STEP", "LEVEL1_INIT", "TRAIN_PARTS")
 
 
 def _read(path):
@@ -2055,9 +2055,121 @@ class TestFrozenGridKnob(unittest.TestCase):
                 self.assertNotIn("\r", text)
                 self.assertTrue(all(ord(c) < 128 for c in text))
                 self.assertIn('FROZEN_INTEGRATION_GRID="${FROZEN_INTEGRATION_GRID:-}"\n', text)
-                self.assertIn("$SYNTH_ARGS $GRID_ARGS $EXTRA_ARGS)", text)
+                # r_level1.sh: the (empty by default) learned-template INIT_ARGS sit between them.
+                tail = "$GRID_ARGS $INIT_ARGS $EXTRA_ARGS)" if path == R_LEVEL1 else "$GRID_ARGS $EXTRA_ARGS)"
+                self.assertIn("$SYNTH_ARGS " + tail, text)
         self.assertIn("FROZEN_INTEGRATION_GRID", re.search(r"LEVEL_ENV_KEYS=\(([^)]*)\)", _read(CASCADE)).group(1))
         self.assertIn("EXTRA_ARGS_L2='--frozen-integration-grid current'", _read(CASCADE))
+
+
+@unittest.skipIf(BASH is None, "bash not available")
+class TestLevel1InitEnv(unittest.TestCase):
+    """learned-template FEAT-001 (design 6.1, 6.2, 13, test 12): LEVEL1_INIT / TRAIN_PARTS in
+    r_level1.sh. Without them the MAIN / CHECK lines are today's; with them --level1-init /
+    --train-parts sit just before EXTRA_ARGS and the parts check runs after the checker."""
+    setUp = TestStubRuns.setUp
+    tearDown = TestStubRuns.tearDown
+    run_script = TestStubRuns.run_script
+
+    def env(self, **kw):
+        d = dict(CASCADE_FROM=os.path.join(self.tmp, "ckpt"), RUN_NAME="lt", EXTRA_ARGS="--lambda-smooth 15")
+        d.update(kw)
+        return d
+
+    def dry(self, **kw):
+        r, _ = self.run_script(R_LEVEL1, **self.env(BGR_DRY_RUN="1", **kw))
+        lines = {ln.split(":", 1)[0]: ln for ln in r.stdout.splitlines()
+                 if ln.startswith(("MAIN:", "CHECK:", "PARTS:"))}
+        return r, lines
+
+    def l1_source(self):
+        d = os.path.join(self.tmp, "src1", "ckpt", "last")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def test_default_unchanged(self):
+        r, base = self.dry()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(base), ["CHECK", "MAIN"])
+        self.assertTrue(base["MAIN"].endswith(" --lambda-smooth 15"), base["MAIN"])
+        for k in ("--level1-init", "--train-parts", "compare_checkpoint_parts"):
+            self.assertNotIn(k, r.stdout)
+        r2, same = self.dry(LEVEL1_INIT="", TRAIN_PARTS="all")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(same, base)
+        r3, calls = self.run_script(R_LEVEL1, **self.env())
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(len(calls), 2, calls)
+        r4, calls4 = self.run_script(R_LEVEL1, **self.env(TRAIN_PARTS="all"))
+        self.assertEqual(calls4, calls)
+
+    def test_fine_tune_lines(self):
+        from runtime import args as A
+        src = self.l1_source()
+        recipe = dict(TASK_RATIO="deform:1", BN_RECAL_BATCHES="0")
+        r0, base = self.dry(**recipe)
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        r, lines = self.dry(LEVEL1_INIT=src, TRAIN_PARTS="deform", **recipe)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        flags = " --level1-init %s --train-parts deform" % src
+        self.assertTrue(lines["MAIN"].endswith(flags + " --lambda-smooth 15"), lines["MAIN"])
+        self.assertEqual(lines["MAIN"].replace(flags, "", 1), base["MAIN"])
+        self.assertEqual(lines["CHECK"], base["CHECK"])
+        run = os.path.join(self.tmp, "results", "lt")
+        self.assertEqual(lines["PARTS"], "PARTS: python scripts/compare_checkpoint_parts.py --run %s --ref %s "
+                                         "--out %s" % (run, src, os.path.join(run, "parts_check.json")))
+        argv = lines["MAIN"].split()
+        a = A.parse_args(argv[argv.index("main.py") + 1:])
+        self.assertEqual((a.level1_init, a.train_parts, a.bn_recal_batches), (src, "deform", 0))
+        # LEVEL1_INIT alone: --level1-init only, no parts check.
+        r, lines = self.dry(LEVEL1_INIT=src, **recipe)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(lines["MAIN"].endswith(" --level1-init %s --lambda-smooth 15" % src), lines["MAIN"])
+        self.assertNotIn("PARTS", lines)
+        # Stub run: main, checker, then the parts check (CPU container call).
+        r, calls = self.run_script(R_LEVEL1, **self.env(LEVEL1_INIT=src, TRAIN_PARTS="deform", **recipe))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 3, calls)
+        self.assertIn("check_mixed_run.py", calls[1])
+        self.assertIn("python scripts/compare_checkpoint_parts.py --run", calls[2])
+        self.assertNotIn("--nv", calls[2])
+        self.assertIn("finished compare_checkpoint_parts exit code 0", r.stdout)
+
+    def test_parts_check_exit_code(self):
+        src = self.l1_source()
+        stub = os.path.join(self.tmp, "bin", "singularity")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\ncase "$*" in *compare_checkpoint_parts*) exit 3;; '
+                    '*check_mixed_run*) exit ${STUB_CHECK_RC:-0};; esac\nexit 0\n' % self.log)
+        recipe = dict(LEVEL1_INIT=src, TRAIN_PARTS="deform", TASK_RATIO="deform:1", BN_RECAL_BATCHES="0")
+        r, calls = self.run_script(R_LEVEL1, **self.env(**recipe))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 3, calls)
+        r, calls = self.run_script(R_LEVEL1, **self.env(STUB_CHECK_RC="5", **recipe))
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)      # the checker's code wins
+        self.assertEqual(len(calls), 3, calls)
+
+    def test_errors(self):
+        src = self.l1_source()
+        cases = [(dict(TRAIN_PARTS="deform", TASK_RATIO="deform:1", BN_RECAL_BATCHES="0"), "needs LEVEL1_INIT"),
+                 (dict(LEVEL1_INIT=src), "needs BN_RECAL_BATCHES=0"),
+                 (dict(LEVEL1_INIT=os.path.join(self.tmp, "nope"), BN_RECAL_BATCHES="0"),
+                  "is neither a checkpoint directory nor a prefix"),
+                 (dict(TRAIN_PARTS="bogus"), "TRAIN_PARTS must be one of: all deform template_head")]
+        for kw, msg in cases:
+            with self.subTest(kw=kw):
+                r, calls = self.run_script(R_LEVEL1, **self.env(**kw))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIsNone(calls)
+                self.assertIn(msg, r.stderr)
+        # Resume: the LEVEL1_INIT guard is skipped once ckpt/last/checkpoint exists.
+        last = os.path.join(self.tmp, "results", "lt", "ckpt", "last")
+        os.makedirs(last)
+        with open(os.path.join(last, "checkpoint"), "w") as f:
+            f.write("x")
+        r, lines = self.dry(LEVEL1_INIT=os.path.join(self.tmp, "nope"), BN_RECAL_BATCHES="0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--level1-init %s" % os.path.join(self.tmp, "nope"), lines["MAIN"])
 
 
 @unittest.skipIf(BASH is None, "bash not available")

@@ -218,7 +218,7 @@ from models import transforms as tfm
 from runtime import losses
 from runtime import metrics as M
 from runtime import optimizers as O
-from runtime.args import parse_task_ratio  # noqa: F401  (re-exported)
+from runtime.args import TRAIN_PARTS, parse_task_ratio  # noqa: F401  (re-exported)
 from runtime.schedulers import ScheduleConfig, lr_at
 
 POSTPROCESS_SEED_OFFSET = {"rigid": 101, "affine": 202, "deform": 303}
@@ -598,6 +598,11 @@ class TrainConfig:
     # post-process (linear steps then also take the uint8 label input), or None (default: no op,
     # no generator, today's step signatures).
     synth: Optional[object] = None
+    # --train-parts (learned-template design 6.2): 'all' = every trainable variable (today's step
+    # and optimizer, verbatim); 'deform' = the deform decoder only (tape with
+    # watch_accessed_variables=False watching those variables, optimizer built on them; needs a
+    # deform-only schedule); 'template_head' = the template head only (FEAT-003).
+    train_parts: str = "all"
 
 
 def synth_recal_slot(b, p):
@@ -805,8 +810,32 @@ class Trainer:
         # so they are in no checkpoint and not in the BN backup / restore.
         self._lso_skip = ({t: tf.Variable(False, dtype=tf.bool, trainable=False, name="lso_skip_%s" % t)
                            for t in self.sources} if cfg.amp else {})
-        O.build_optimizer(self.optimizer, self.model.trainable_variables)
+        # --train-parts (learned-template design 6.2): the variables the tape watches and the
+        # optimizer holds. 'all' = model.trainable_variables (today).
+        self._train_vars = self._select_train_vars(cfg.train_parts)
+        O.build_optimizer(self.optimizer, self._train_vars)
         self.rebuild_steps()
+
+    def _select_train_vars(self, parts):
+        """Trained variable list of `parts` (`TRAIN_PARTS`); ValueError on a bad value or a run
+        that cannot train that part."""
+        if parts not in TRAIN_PARTS:
+            raise ValueError("train_parts must be one of %s, got %r" % (TRAIN_PARTS, parts))
+        if parts == "all":
+            return self.model.trainable_variables
+        if DEFORM not in self.sources or self.schedule.tasks != [DEFORM]:
+            raise ValueError("train_parts %s needs a deform-only schedule with a deform source, got "
+                             "tasks %s" % (parts, self.schedule.tasks))
+        if getattr(self.model, "deform_decoder", None) is None:
+            raise ValueError("train_parts %s needs a model with a deform decoder" % parts)
+        if parts == "deform":
+            return list(self.model.deform_decoder.trainable_variables)
+        raise ValueError("train_parts template_head needs a template head")
+
+    @property
+    def train_variables(self):
+        """The variables the optimizer holds and the deform step trains (``--train-parts``)."""
+        return self._train_vars
 
     # ------------------------------------------------------------------ step functions
     def checkpoint_variables(self):
@@ -956,6 +985,8 @@ class Trainer:
         chain = self._n_stages == 2            # trace-time switch: frozen 4 -> 2 chain (level 1)
         stage = self._skip_mode == "stage"     # trace-time switch: per-stage skip (retrain-prereqs 4.3)
         on4, on2 = self._stage_skip_on(task)
+        # trace-time switch (learned-template design 6.2): 'all' = today's tape and variables
+        parts_all = cfg.train_parts == "all"
 
         def body(images, labels, t_dali=None, skip=None):
             self.trace_counts[task] += 1          # Python side effect: runs only while tracing
@@ -991,8 +1022,15 @@ class Trainer:
                 x_in = CS.prewarp_deform(batch["images"], U)
             stats = list(model.non_trainable_variables)
             backup = [tf.identity(v) for v in stats]
-            tvars = model.trainable_variables
-            with tf.GradientTape() as tape:
+            if parts_all:
+                tvars = model.trainable_variables
+                tape_cm = tf.GradientTape()
+            else:                                 # --train-parts: only the selected variables
+                tvars = self._train_vars
+                tape_cm = tf.GradientTape(watch_accessed_variables=False)
+            with tape_cm as tape:
+                if not parts_all:
+                    tape.watch(tvars)
                 out = model(x_in, task=task, training=True)
                 if cascade is not None:           # composed field; losses on the ORIGINAL batch
                     u, u_inv = diffeo.compose_cascade(U, U_inv, out["u"], out["u_inv"], **cascade_kw)
