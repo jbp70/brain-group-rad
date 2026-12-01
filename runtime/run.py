@@ -212,6 +212,7 @@ from data_loading import dali_loader
 from data_loading import params as P
 from data_loading.postprocess import MIN_PAIRS, DeformPostprocess, LinearPostprocess, num_pairs_static
 from models import cascade as CS
+from models import chunked_forward
 from models import diffeo
 from models import layers as L
 from models import transforms as tfm
@@ -380,20 +381,27 @@ def deform_diagnostics(out):
     <= 0 at every voxel of every image). Plus diag_v_rms_vox (RMS |v| of the centered SVF),
     diag_v_raw_mean_rms_vox (RMS |mean_i v_raw_i|: what the centering removed), diag_u_max_vox
     (max |u|) and diag_fold_frac (mean folding fraction J <= 0 over the group).
+    Without ``dec_feat`` in `out` (the chunked V3 forward, `models.chunked_forward`) the three
+    feature keys are omitted (the model's deform call always returns it: default unchanged).
     """
-    f = tf.cast(out["dec_feat"], tf.float32)
-    spread = tf.reduce_mean(tf.math.reduce_std(f, axis=0))
+    feat = "dec_feat" in out
+    if feat:
+        f = tf.cast(out["dec_feat"], tf.float32)
+        spread = tf.reduce_mean(tf.math.reduce_std(f, axis=0))
     v = tf.cast(out["v"], tf.float32)
     v_raw_mean = tf.reduce_mean(tf.cast(out["v_raw"], tf.float32), axis=0)
     u = tf.cast(out["u"], tf.float32)
-    return {"diag_feat_spread": spread,
-            "diag_feat_rel_spread": tf.math.divide_no_nan(spread, tf.reduce_mean(tf.abs(f))),
-            "diag_dead_frac": tf.reduce_mean(tf.cast(tf.reduce_all(f <= 0.0, axis=[0, 1, 2, 3]),
-                                                     tf.float32)),
-            "diag_v_rms_vox": tf.sqrt(tf.reduce_mean(tf.reduce_sum(tf.square(v), axis=-1))),
-            "diag_v_raw_mean_rms_vox": tf.sqrt(tf.reduce_mean(tf.reduce_sum(tf.square(v_raw_mean), axis=-1))),
-            "diag_u_max_vox": tf.reduce_max(tf.norm(u, axis=-1)),
-            "diag_fold_frac": tf.reduce_mean(diffeo.folding_fraction(u))}
+    res = {}
+    if feat:
+        res["diag_feat_spread"] = spread
+        res["diag_feat_rel_spread"] = tf.math.divide_no_nan(spread, tf.reduce_mean(tf.abs(f)))
+        res["diag_dead_frac"] = tf.reduce_mean(tf.cast(tf.reduce_all(f <= 0.0, axis=[0, 1, 2, 3]),
+                                                       tf.float32))
+    res["diag_v_rms_vox"] = tf.sqrt(tf.reduce_mean(tf.reduce_sum(tf.square(v), axis=-1)))
+    res["diag_v_raw_mean_rms_vox"] = tf.sqrt(tf.reduce_mean(tf.reduce_sum(tf.square(v_raw_mean), axis=-1)))
+    res["diag_u_max_vox"] = tf.reduce_max(tf.norm(u, axis=-1))
+    res["diag_fold_frac"] = tf.reduce_mean(diffeo.folding_fraction(u))
+    return res
 
 
 def collapse_diagnostics(pre_head, params):
@@ -602,7 +610,8 @@ class TrainConfig:
     # --train-parts (learned-template design 6.2): 'all' = every trainable variable (today's step
     # and optimizer, verbatim); 'deform' = the deform decoder only (tape with
     # watch_accessed_variables=False watching those variables, optimizer built on them; needs a
-    # deform-only schedule); 'template_head' = the template head only (FEAT-003).
+    # deform-only schedule); 'template_head' = the template head only (V3, design 8.1: the deform
+    # task's step is `Trainer._make_template_step`, the deform post-process has no one-hot).
     train_parts: str = "all"
     # Learned template (learned-template design 4.1 / 4.2): a `models.template_config.TemplateConfig`
     # (forward template loss in the deform step, validation metrics, template PNG) or None
@@ -789,6 +798,8 @@ class Trainer:
             raise ValueError("max_pairs must be an int >= 0 (0 = no cap), got %r" % (cfg.max_pairs,))
         self.step = tf.Variable(0, dtype=tf.int64, trainable=False, name="global_step")
         self.postprocess = {}
+        # V3 (learned-template design 8.1): the head-only step never reads the one-hot.
+        pp_kw = {"with_onehot": False} if cfg.train_parts == "template_head" else {}
         for t in self.sources:
             if t == DEFORM:
                 self.postprocess[t] = DeformPostprocess(
@@ -796,7 +807,7 @@ class Trainer:
                     seed=cfg.seed + POSTPROCESS_SEED_OFFSET[t], n_classes=cfg.n_classes,
                     residual_affine=cfg.deform_residual_affine, min_pairs=cfg.min_pairs,
                     intensity_aug=cfg.intensity_aug_tf, max_pairs=int(cfg.max_pairs),
-                    synth=cfg.synth)
+                    synth=cfg.synth, **pp_kw)
             else:
                 self.postprocess[t] = LinearPostprocess(t, self.level, flip_prob=cfg.flip_prob,
                                                         p_pair=cfg.p_pair,
@@ -851,7 +862,24 @@ class Trainer:
             if self.template_head is not None:        # V2: the head trains with the decoder
                 out += list(self.template_head.trainable_variables)
             return out
-        raise ValueError("train_parts template_head needs a template head")
+        # 'template_head' (V3, design 8.1): the head only; the registration runs in eval mode.
+        if self.template_head is None:
+            raise ValueError("train_parts template_head needs a template head")
+        tcfg = self.template_cfg
+        if not float(tcfg.lambda_fwd_ncc) > 0:
+            raise ValueError("train_parts template_head needs lambda_fwd_ncc > 0, got %r" % tcfg.lambda_fwd_ncc)
+        if float(tcfg.lambda_fwd_dice) > 0:
+            raise ValueError("train_parts template_head: the forward Dice gives the head no gradient "
+                             "(lambda_fwd_dice %r)" % tcfg.lambda_fwd_dice)
+        deform_skip = dict(self.stage_skip_probs(DEFORM))
+        if float(self.cfg.cascade_skip_prob) > 0 or any(p > 0 for p in deform_skip.values()):
+            raise ValueError("train_parts template_head: no deform stage skip (cascade_skip_prob %r, "
+                             "deform stage skips %s)" % (self.cfg.cascade_skip_prob, deform_skip))
+        if self.cfg.deform_residual_affine:
+            raise ValueError("train_parts template_head does not support deform_residual_affine")
+        if int(tcfg.reg_chunk) > 0:
+            chunked_forward.check_supported(self.model, int(tcfg.reg_chunk))
+        return list(self.template_head.trainable_variables)
 
     @property
     def train_variables(self):
@@ -891,8 +919,11 @@ class Trainer:
         return pp(*inputs[:n], labels=inputs[n], **kw)
 
     def rebuild_steps(self):
-        """Re-create every train / validation tf.function (re-trace on next use)."""
-        self._steps = {t: self._make_deform_step() if t == DEFORM else self._make_train_step(t)
+        """Re-create every train / validation tf.function (re-trace on next use). With
+        train_parts 'template_head' the deform task's step is `_make_template_step` (V3, N2-2)."""
+        v3 = self.cfg.train_parts == "template_head"
+        self._steps = {t: (self._make_template_step() if v3 else self._make_deform_step())
+                       if t == DEFORM else self._make_train_step(t)
                        for t in self.sources}
         self._val_fns = {}
 
@@ -1140,6 +1171,118 @@ class Trainer:
         if residual:
             return tf.function(lambda images, labels, t_dali: body(images, labels, t_dali),
                                input_signature=signature)
+        return tf.function(lambda images, labels: body(images, labels), input_signature=signature)
+
+    def _make_template_step(self):
+        """The deform task's step with train_parts 'template_head' (V3, learned-template design
+        8.1; NITs N2-2 / N2-4): same DALI signature and cascade skip input as the deform step (the
+        skip is accepted and ignored: no deform stage skip, checked in `_select_train_vars`),
+        counted in ``trace_counts['deform']``. The frozen chain, the model (eval mode, or
+        `chunked_forward.deform_eval` with template reg_chunk > 0) and the warp of the original
+        images run outside the tape and are stop-gradient; the tape watches only the head.
+        Objective = lambda_fwd_ncc x fwd_ncc_loss + lambda_anchor x anchor (`TPL.forward_terms`
+        with grad_fields False). No backward / pair / smoothness term, no BN backup (no BN
+        statistic changes in eval mode). Results: 'loss' (the objective before the task weight),
+        'finite', 'grad_norm', 'n_vars_updated', ENC_GRAD_KEYS (0: no encoder variable),
+        TASK_GRAD_NORM_KEYS (with task_grad_norm > 0), PAIR_COUNT_KEY (min_pairs 'n' or a cap),
+        the template logs, the deform diagnostics of the registration forward (no diag_feat_*
+        keys on the chunked path), DEFORM_CASCADE_DIAG_KEYS with a cascade, 'lso_skipped' under
+        AMP and 'synth' with synthesis on."""
+        model, opt, cfg = self.model, self.optimizer, self.cfg
+        task = DEFORM
+        shapes, dtypes = dali_loader.deform_output_signature(self.level, self._group_size(task), False)
+        signature = [tf.TensorSpec(s, tf.as_dtype(d)) for s, d in zip(shapes, dtypes)]
+        synth_on = self._synth_on
+        amp = bool(cfg.amp)
+        w = self._task_weight(task)
+        norm_on = self.task_grad_norm > 0
+        pairs_on = cfg.min_pairs == "n" or cfg.max_pairs > 0
+        cascade = self.cascade
+        tcfg, head = self.template_cfg, self.template_head
+        chunk = int(tcfg.reg_chunk)
+        lam_f, lam_a = float(tcfg.lambda_fwd_ncc), float(tcfg.lambda_anchor)
+        tvars = self._train_vars
+
+        def body(images, labels, skip=None):
+            del skip                               # no deform stage skip in V3 (accepted, ignored)
+            self.trace_counts[task] += 1          # Python side effect: runs only while tracing
+            batch = self._pp_call(task, [images, labels])
+            x = batch["images"]
+            in_finite = tf.reduce_all(tf.math.is_finite(x))
+            x = tf.where(in_finite, x, tf.zeros_like(x))
+            batch["images"] = x
+            x_in = x
+            if cascade is not None:               # frozen stage / chain + pre-warp (eval)
+                prev = cascade.deform(x)
+                U, U_inv = prev["U"], prev["U_inv"]
+                x_in = CS.prewarp_deform(x, U)
+            if chunk > 0:
+                res = chunked_forward.deform_eval(model, x_in, chunk)
+            else:
+                res = model(x_in, task=task, training=False)
+            out = dict(res)
+            if cascade is not None:
+                u_c, ui_c = diffeo.compose_cascade(U, U_inv, res["u"], res["u_inv"], lean=True)
+                out.update(u=u_c, u_inv=ui_c, u_res=res["u"])
+            u, u_inv = tf.stop_gradient(out["u"]), tf.stop_gradient(out["u_inv"])
+            W = tf.stop_gradient(diffeo.warp(x, u, lean=True, lean_images_grad=False))
+            with tf.GradientTape(watch_accessed_variables=False) as tape:
+                tape.watch(tvars)
+                with tf.name_scope(TPL.NAME_SCOPE):
+                    t = TPL.forward_terms(u, u_inv, W, x, batch["labels"], head, tcfg, self.ncc_window,
+                                          grad_fields=False)
+                    parts = [tf.constant(lam_f, tf.float32) * t["fwd_ncc_loss"]]
+                    if lam_a > 0:
+                        parts.append(tf.constant(lam_a, tf.float32) * t["anchor"])
+                    loss = tf.add_n(parts)
+                objective = loss
+                if w != 1.0 and not norm_on:
+                    objective = objective * tf.constant(w, objective.dtype)
+                scaled = opt.get_scaled_loss(objective) if amp else objective
+            grads = tape.gradient(scaled, tvars)
+            diag = deform_diagnostics(out)
+            if cascade is not None:
+                diag["diag_u_res_max_vox"] = tf.reduce_max(tf.norm(tf.cast(out["u_res"], tf.float32), axis=-1))
+            pairs = [(g, v) for g, v in zip(grads, tvars) if g is not None]   # static filter
+            gs = [g for g, _ in pairs]
+            vs = [v for _, v in pairs]
+            if amp:
+                gs = opt.get_unscaled_gradients(gs)
+            gnorm = tf.linalg.global_norm(gs)
+            finite = tf.logical_and(tf.math.is_finite(loss), tf.math.is_finite(gnorm))
+            finite = tf.logical_and(finite, in_finite)
+            norm_res = {}
+            if norm_on:
+                gs_applied, factor, norm_res = self._normalise_gradients(gs, gnorm, w)
+                enc_diag = self._enc_grad_diagnostics(gs, vs, gnorm, 1.0, post=factor)
+            else:
+                gs_applied = gs
+                enc_diag = self._enc_grad_diagnostics(gs, vs, gnorm, w)
+
+            def apply():
+                opt.apply_gradients(zip(gs_applied, vs))
+                return tf.constant(True)
+
+            gate, lso_skipped = self._apply_gate(task, amp, in_finite, finite, loss)
+            tf.cond(gate, apply, lambda: tf.constant(False))
+            self.step.assign_add(1)
+            res_out = dict(t["logs"])
+            res_out["loss"] = loss
+            res_out.update(diag)
+            res_out.update(enc_diag)
+            res_out.update(norm_res)
+            if pairs_on:
+                res_out[PAIR_COUNT_KEY] = tf.size(batch["pair_i"])
+            res_out.update(grad_norm=gnorm, finite=finite, n_vars_updated=tf.constant(len(pairs)))
+            if lso_skipped is not None:
+                res_out["lso_skipped"] = lso_skipped
+            if synth_on:
+                res_out["synth"] = tf.cast(batch["synth"], tf.float32)
+            return res_out
+
+        if cascade is not None:
+            return tf.function(lambda images, labels, skip: body(images, labels, skip),
+                               input_signature=signature + [self._skip_spec()])
         return tf.function(lambda images, labels: body(images, labels), input_signature=signature)
 
     def _make_train_step(self, task):
@@ -2196,6 +2339,8 @@ class Trainer:
     def _update_collapse(self, step, task, res):
         """Count consecutive collapse-suspect finite steps; warn once per streak at the patience."""
         cfg = self.cfg
+        if "diag_feat_rel_spread" not in res:     # V3 chunked forward: no decoder features
+            return
         suspect = (res["diag_feat_rel_spread"] < float(cfg.collapse_rel_spread)
                    or res["grad_norm"] < float(cfg.collapse_grad_norm))
         self.collapse_streak = self.collapse_streak + 1 if suspect else 0
@@ -2250,8 +2395,8 @@ class Trainer:
                 recs.append(h)
                 if len(recs) == w:
                     break
-        if len(recs) < w:
-            return {DEFORM: None}
+        if len(recs) < w or any("soft_dice_tmpl" not in h for h in recs):
+            return {DEFORM: None}         # too few steps, or the V3 template step (no Dice term)
         return {DEFORM: {"soft_dice_tmpl": float(np.mean([h["soft_dice_tmpl"] for h in recs])),
                          "fold_frac": float(np.mean([h["diag_fold_frac"] for h in recs]))}}
 
@@ -2393,11 +2538,13 @@ class Trainer:
                 if PAIR_COUNT_KEY in res:
                     acc.update({pre + PAIR_COUNT_KEY: res[PAIR_COUNT_KEY]})
                 if task == DEFORM:
-                    acc.update({pre + k: res[k] for k in DEFORM_LOSS_KEYS})
+                    # 'if k in res': the V3 template step has no backward-loss keys (and no
+                    # diag_feat_* keys on its chunked path); default steps log every key.
+                    acc.update({pre + k: res[k] for k in DEFORM_LOSS_KEYS if k in res})
                     acc.update({pre + k: res[k] for k in DEFORM_NCC_KEYS if k in res})
                     acc.update({pre + k: res[k] for k in TPL.TRAIN_LOG_KEYS if k in res})
                     acc.update({"train/grad_norm": res["grad_norm"]})
-                    acc.update({pre + k: res[k] for k in DEFORM_DIAG_KEYS})
+                    acc.update({pre + k: res[k] for k in DEFORM_DIAG_KEYS if k in res})
                     acc.update({pre + k: res[k] for k in DEFORM_CASCADE_DIAG_KEYS if k in res})
                 else:
                     acc.update({pre + "loss": res["loss"], pre + "center": res["center"],

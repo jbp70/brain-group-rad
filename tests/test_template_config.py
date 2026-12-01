@@ -112,6 +112,27 @@ class TestParser(unittest.TestCase):
         v3_nohead = [x for x in V3 if x not in ("--template-head", "h1")]
         self.fails(v3_nohead, "--train-parts template_head needs --template-head h1")
 
+    def test_v3_group_size_rules(self):
+        """FEAT-003: int32 bounds of the V3 level-1 forward (design K8 / 8.2)."""
+        self.assertEqual((A.TEMPLATE_UNCHUNKED_MAX_N, A.TEMPLATE_CHUNKED_MAX_N), (9, 19))
+        v3 = V3[:]
+        i = v3.index("--deform-group-size")
+
+        def with_n(n):
+            out = list(v3)
+            out[i + 1] = str(n)
+            return out
+
+        A.parse_args(with_n(9))                                   # unchunked up to N 9
+        self.fails(with_n(10), "with --deform-group-size 10 > 9 needs --template-reg-chunk > 0")
+        self.fails(with_n(16), "exceeds the int32 per-tensor element limit above N 9")
+        a = A.parse_args(with_n(16) + ["--template-reg-chunk", "4"])
+        self.assertEqual((a.deform_group_size, A.template_config_from_args(a).reg_chunk), (16, 4))
+        A.parse_args(with_n(19) + ["--template-reg-chunk", "9"])
+        self.fails(with_n(16) + ["--template-reg-chunk", "10"], "--template-reg-chunk must be <= 9")
+        self.fails(with_n(20) + ["--template-reg-chunk", "4"], "--deform-group-size must be <= 19, got 20")
+        A.parse_args(V2 + ["--deform-group-size", "12"])          # V0-V2: no V3 bound
+
 
 class TestRecords(unittest.TestCase):
     def test_constants(self):

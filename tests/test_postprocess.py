@@ -591,8 +591,12 @@ class TestSynthCallSignature(unittest.TestCase):
             self.assertEqual([p.name for p in params if p.kind == kinds.KEYWORD_ONLY], kwonly, cls)
             self.assertTrue(all(p.default is None for p in params if p.kind == kinds.KEYWORD_ONLY))
             init = list(inspect.signature(cls.__init__).parameters.values())
-            self.assertEqual(init[-1].name, "synth")
-            self.assertIsNone(init[-1].default)
+            init_pos = [p for p in init if p.kind == kinds.POSITIONAL_OR_KEYWORD]
+            self.assertEqual(init_pos[-1].name, "synth")
+            self.assertIsNone(init_pos[-1].default)
+            # learned-template FEAT-003: DeformPostprocess gains keyword-only with_onehot=True
+            init_kw = [(p.name, p.default) for p in init if p.kind == kinds.KEYWORD_ONLY]
+            self.assertEqual(init_kw, [("with_onehot", True)] if cls is pp.DeformPostprocess else [], cls)
 
     def test_positional_extra_arg_rejected(self):
         n = 2

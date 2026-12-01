@@ -344,18 +344,22 @@ class DeformPostprocess:
       synth: `params.SynthConfig` with prob > 0 (step 0b: the label input holds synthfine ids,
         images synthesised from them, labels mapped to train18 by a gather; own generator
         ``synth_generator``) or None / prob 0 (default: no op, both attributes None).
+      with_onehot (keyword-only, default True = today's dict): False omits the ``onehot`` key
+        (learned-template design 8.1: the V3 head-only step never reads it); every other key and
+        the generator draws are identical.
 
     Call with ``(images, labels[, t_dali])``; ``flip_axes`` overrides the random flip state;
     keyword-only ``synth_override`` (None = drawn flag, Python bool = forced; ignored off).
     Returns dict: images float32 [N, X, Y, Z, C], labels int32 [N, X, Y, Z], onehot float32
-    [N, X, Y, Z, n_classes], pair_i / pair_j int32 [P], flip_axes bool [3] (+ T_render float32
+    [N, X, Y, Z, n_classes] (absent with ``with_onehot`` False), pair_i / pair_j int32 [P], flip_axes bool [3] (+ T_render float32
     [N, 4, 4] mm with the residual affine; + synth bool [] with synthesis on).
     """
 
     def __init__(self, level, flip_prob=0.5, p_pdice=0.1, seed=0, n_classes=P.N_TRAIN_LABELS,
                  residual_affine=False, pixel_center=P.DALI_PIXEL_CENTER, min_pairs="1",
-                 intensity_aug=None, max_pairs=0, synth=None):
+                 intensity_aug=None, max_pairs=0, synth=None, *, with_onehot=True):
         self.task = P.DEFORM_TASK
+        self.with_onehot = bool(with_onehot)
         self.level = P.check_level(level)
         self.flip_prob = np.broadcast_to(np.asarray(flip_prob, np.float32), (3,)).copy()
         self.p_pdice = float(p_pdice)
@@ -398,9 +402,13 @@ class DeformPostprocess:
         n = tf.shape(images)[0]
         pair_i, pair_j = sample_pairs(self.generator, n, self.p_pdice, self.min_pairs,
                                       self.max_pairs)
-        out = {"images": images, "labels": labels,
-               "onehot": tf.one_hot(labels, self.n_classes, dtype=tf.float32),
-               "pair_i": pair_i, "pair_j": pair_j, "flip_axes": flip_axes}
+        if self.with_onehot:
+            out = {"images": images, "labels": labels,
+                   "onehot": tf.one_hot(labels, self.n_classes, dtype=tf.float32),
+                   "pair_i": pair_i, "pair_j": pair_j, "flip_axes": flip_axes}
+        else:                                # Python switch: no one-hot op at all
+            out = {"images": images, "labels": labels, "pair_i": pair_i, "pair_j": pair_j,
+                   "flip_axes": flip_axes}
         if self.residual_affine:
             out["T_render"] = tf.cast(mats[0], tf.float32)
         if synth_flag is not None:

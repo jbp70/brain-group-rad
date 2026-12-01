@@ -140,6 +140,10 @@ ALL_TASKS = ("rigid", "affine", "deform")
 FROZEN_INTEGRATION_GRIDS = ("native", "current")
 # --train-parts values (learned-template design 6.2; runtime.run.Trainer imports this tuple).
 TRAIN_PARTS = ("all", "deform", "template_head")
+# V3 group-size bounds at level 1 (learned-template design K8 / 8.2): unchunked deform forward
+# N <= 9 (d1 concat [N, V, 32] < 2^31), chunked forward N <= 19 (stem [N, V, 16]), chunk <= 9.
+TEMPLATE_UNCHUNKED_MAX_N = 9
+TEMPLATE_CHUNKED_MAX_N = 19
 _MC = ModelConfig()
 
 
@@ -688,7 +692,8 @@ def build_parser():
                    "stop-gradient on the weights (memory fallback)")
     g.add_argument("--template-reg-chunk", type=int, default=0,
                    help="V3 only (--train-parts template_head): images per chunk of the chunked "
-                   "full-resolution eval forward (0 = unchunked, default)")
+                   "full-resolution eval forward (0 = unchunked, default; <= 9; required above "
+                   "--deform-group-size 9, which allows N <= 19)")
     g = p.add_argument_group("DALI")
     g.add_argument("--num-threads", type=int, default=4)
     g.add_argument("--prefetch", type=int, default=1)
@@ -1210,6 +1215,22 @@ def _check_template_args(parser, args, cascade, deform):
     if args.deform_group_size < need:
         parser.error("--template-fwd-mode %s needs --deform-group-size >= %d, got %d"
                      % (args.template_fwd_mode, need, args.deform_group_size))
+    if args.train_parts == "template_head":
+        # Design K8 / 8.2-8.3 (level 1, d12hs widths): the unchunked deform forward hits TF's int32
+        # per-tensor element limit above N 9 (d1 concat [N, V, 32]); the chunked forward holds
+        # the stem [N, V, 16] for all N (N <= 19) and d1 per chunk (chunk <= 9).
+        lim = TEMPLATE_UNCHUNKED_MAX_N
+        if args.deform_group_size > lim and args.template_reg_chunk == 0:
+            parser.error("--train-parts template_head with --deform-group-size %d > %d needs "
+                         "--template-reg-chunk > 0 (the unchunked level-1 deform forward exceeds the "
+                         "int32 per-tensor element limit above N %d)" % (args.deform_group_size, lim, lim))
+        if args.template_reg_chunk > lim:
+            parser.error("--template-reg-chunk must be <= %d (one chunk's d1 input must stay below the "
+                         "int32 element limit), got %d" % (lim, args.template_reg_chunk))
+        if args.template_reg_chunk > 0 and args.deform_group_size > TEMPLATE_CHUNKED_MAX_N:
+            parser.error("--train-parts template_head: the chunked forward holds the stem output of all "
+                         "images (int32 limit): --deform-group-size must be <= %d, got %d"
+                         % (TEMPLATE_CHUNKED_MAX_N, args.deform_group_size))
 
 
 def synth_config_from_args(args):
