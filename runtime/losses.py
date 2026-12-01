@@ -442,7 +442,8 @@ def pair_terms_recompute(onehot, u, u_inv, pair_i, pair_j, n_pairs, images=None,
 
 def deform_loss(out, batch, lambda_pdice=1.0, lambda_smooth=0.5, smooth_order=1,
                 lambda_dice_tmpl=1.0, lambda_ncc_tmpl=0.0, lambda_ncc_pair=0.0, ncc_window=5,
-                lean_sampler=False, lean_losses=False, pair_recompute=False, n_pairs=None):
+                lean_sampler=False, lean_losses=False, pair_recompute=False, n_pairs=None,
+                return_warped=False, return_warped_onehot=False):
     """Total deformable loss from a model output (``u``, ``u_inv``) and a `DeformPostprocess`
     batch (``onehot``, ``pair_i``, ``pair_j``; ``images`` only when an LNCC weight is > 0).
 
@@ -456,6 +457,10 @@ def deform_loss(out, batch, lambda_pdice=1.0, lambda_smooth=0.5, smooth_order=1,
     default False = today's ops): the pairwise Dice / LNCC via `pair_terms_recompute`, one pair
     alive at a time; ``n_pairs`` = the static pair count (default: the static length of
     ``batch['pair_i']``). The template terms are unchanged.
+    ``return_warped`` (learned-template design 4.1; default False = today's ops): also return
+    ``_warped_img`` = the warped images (the template-LNCC warp when lambda_ncc_tmpl > 0, else
+    computed with the same lean / non-lean call) and, with ``return_warped_onehot``, the warped
+    one-hot ``_warped_onehot``; the caller pops both private keys before logging.
     """
     lam_dt, lam_nt, lam_np = float(lambda_dice_tmpl), float(lambda_ncc_tmpl), float(lambda_ncc_pair)
     if (lam_nt > 0 or lam_np > 0) and "images" not in batch:
@@ -519,4 +524,14 @@ def deform_loss(out, batch, lambda_pdice=1.0, lambda_smooth=0.5, smooth_order=1,
         loss = loss + tf.constant(lam_np, u.dtype) * np_loss
         res.update(ncc_pair=tf.reduce_mean(ncc_p), ncc_pair_loss=np_loss)
     res["loss"] = loss
+    if return_warped:                       # trace-time switch (learned template): off adds no op
+        if lam_nt <= 0:
+            images = tf.cast(_float(batch["images"]), u.dtype)
+            if lean_sampler:
+                warped_img = diffeo.warp(images, u, lean=True, lean_images_grad=False)
+            else:
+                warped_img = diffeo.warp(images, u)
+        res["_warped_img"] = warped_img
+        if return_warped_onehot:
+            res["_warped_onehot"] = warped
     return res

@@ -218,6 +218,7 @@ from models import transforms as tfm
 from runtime import losses
 from runtime import metrics as M
 from runtime import optimizers as O
+from runtime import template as TPL
 from runtime.args import TRAIN_PARTS, parse_task_ratio  # noqa: F401  (re-exported)
 from runtime.schedulers import ScheduleConfig, lr_at
 
@@ -603,6 +604,10 @@ class TrainConfig:
     # watch_accessed_variables=False watching those variables, optimizer built on them; needs a
     # deform-only schedule); 'template_head' = the template head only (FEAT-003).
     train_parts: str = "all"
+    # Learned template (learned-template design 4.1 / 4.2): a `models.template_config.TemplateConfig`
+    # (forward template loss in the deform step, validation metrics, template PNG) or None
+    # (default: no op, no key; `runtime.args.template_config_from_args`).
+    template: Optional[object] = None
 
 
 def synth_recal_slot(b, p):
@@ -671,9 +676,22 @@ class Trainer:
     """
 
     def __init__(self, model, optimizer, sources, S, cfg, logger=None, checkpoint=None, val_sets=None,
-                 controls=None, cascade=None):
+                 controls=None, cascade=None, template_head=None):
         self.model = model
         self.cascade = cascade
+        # Learned template (design 4.1): a Python trace-time switch; off = no op, no variable.
+        self.template_head = template_head
+        self.template_cfg = cfg.template
+        self._template_on = cfg.template is not None
+        if self._template_on:
+            want_head = cfg.template.head != "none"
+            if want_head != (template_head is not None):
+                raise ValueError("template: head %r but template_head %s" % (
+                    cfg.template.head, "given" if template_head is not None else "missing"))
+            if cfg.train_parts == "all":
+                raise ValueError("template: needs train_parts 'deform' or 'template_head', got 'all'")
+        elif template_head is not None:
+            raise ValueError("template_head given but the template is off (TrainConfig.template None)")
         self.optimizer = optimizer
         self.sources = dict(sources)
         self.cfg = cfg
@@ -829,7 +847,10 @@ class Trainer:
         if getattr(self.model, "deform_decoder", None) is None:
             raise ValueError("train_parts %s needs a model with a deform decoder" % parts)
         if parts == "deform":
-            return list(self.model.deform_decoder.trainable_variables)
+            out = list(self.model.deform_decoder.trainable_variables)
+            if self.template_head is not None:        # V2: the head trains with the decoder
+                out += list(self.template_head.trainable_variables)
+            return out
         raise ValueError("train_parts template_head needs a template head")
 
     @property
@@ -987,6 +1008,14 @@ class Trainer:
         on4, on2 = self._stage_skip_on(task)
         # trace-time switch (learned-template design 6.2): 'all' = today's tape and variables
         parts_all = cfg.train_parts == "all"
+        # trace-time switch (learned-template design 4.1): off = deform_loss called as today
+        tpl_on = self._template_on
+        tcfg, head = self.template_cfg, self.template_head
+        tpl_fdice = tpl_on and tcfg.lambda_fwd_dice > 0
+        if tpl_on:
+            ncc_kw = dict(ncc_kw, return_warped=True)
+            if tpl_fdice:
+                ncc_kw["return_warped_onehot"] = True
 
         def body(images, labels, t_dali=None, skip=None):
             self.trace_counts[task] += 1          # Python side effect: runs only while tracing
@@ -1036,6 +1065,23 @@ class Trainer:
                     u, u_inv = diffeo.compose_cascade(U, U_inv, out["u"], out["u_inv"], **cascade_kw)
                     out = dict(out, u=u, u_inv=u_inv, u_res=out["u"])
                 terms = losses.deform_loss(out, batch, lam_p, lam_s, order, **ncc_kw)
+                if tpl_on:                        # forward template terms (design 4.1 / 4.2)
+                    with tf.name_scope(TPL.NAME_SCOPE):
+                        t = TPL.forward_terms(
+                            out["u"], out["u_inv"], terms.pop("_warped_img"), batch["images"],
+                            batch["labels"], head, tcfg, self.ncc_window,
+                            warped_onehot=terms.pop("_warped_onehot", None),
+                            onehot=batch["onehot"] if tpl_fdice else None, grad_fields=True)
+                        extra = []
+                        if tcfg.lambda_fwd_ncc > 0:
+                            extra.append(tf.constant(tcfg.lambda_fwd_ncc, tf.float32) * t["fwd_ncc_loss"])
+                        if tpl_fdice:
+                            extra.append(tf.constant(tcfg.lambda_fwd_dice, tf.float32) * t["fwd_dice_loss"])
+                        if head is not None and tcfg.lambda_anchor > 0:
+                            extra.append(tf.constant(tcfg.lambda_anchor, tf.float32) * t["anchor"])
+                        if extra:
+                            terms["loss"] = terms["loss"] + tf.add_n(extra)
+                        terms.update(t["logs"])
                 objective = terms["loss"]
                 if w != 1.0 and not norm_on:
                     objective = objective * tf.constant(w, objective.dtype)
@@ -1313,6 +1359,8 @@ class Trainer:
                     out.append(v)
 
         add(self.model.variables)
+        if self.template_head is not None:
+            add(self.template_head.variables)
         inner = O.inner_optimizer(self.optimizer)
         add(inner.variables())
         add([getattr(inner, "iterations", None), getattr(inner, "_learning_rate", None)])
@@ -1702,6 +1750,12 @@ class Trainer:
                 if frozen_outs is not None:
                     keys = CHAIN_DEFORM_FROZEN_KEYS if self._n_stages == 2 else ("U", "U_inv", "V")
                     frozen_outs.append({k: out[k].numpy() for k in keys})
+            if self._template_on and not train_mode:   # learned template (design 13), eager
+                tm, vols = TPL.validation_metrics(grp["images"], out["u"], out["u_inv"], grp["labels"],
+                                                  self.template_head, self.template_cfg, self.ncc_window)
+                ex["template_metrics"] = tm
+                if self.cfg.val_png_dir and g == int(self.cfg.val_png_group):
+                    ex["template_volumes"] = vols
             ex["u"] = out["u"].numpy()
             errs.append(e)
             extras.append(ex)
@@ -1812,10 +1866,42 @@ class Trainer:
         out.update(self._identity_deform_metrics(name, vs, groups))
         if self.cascade is not None:
             out.update(self._frozen_baseline_metrics(name, vs, groups, frozen_outs))
+        if self._template_on:                     # learned template: means over the groups
+            tms = [ex["template_metrics"] for ex in extras if "template_metrics" in ex]
+            for k in TPL.VAL_KEYS:
+                vals = [tm[k] for tm in tms if k in tm]
+                if vals:
+                    out["%s/%s" % (pre, k)] = float(np.mean(vals))
         g = int(self.cfg.val_png_group)
         if self.cfg.val_png_dir and 0 <= g < len(groups):
             self._write_deform_png(name, groups[g], extras[g], out, int(self.step.numpy()))
+            if "template_volumes" in extras[g]:
+                self._write_template_png(name, extras[g]["template_volumes"], out, int(self.step.numpy()))
         return out
+
+    def _write_template_png(self, name, vols, metrics, step):
+        """Learned-template validation PNG (`runtime.val_png.write_template_png`), file
+        ``template_step<step>.png`` (set name prefixed for sets other than 'deform'). Never raises."""
+        cfg = self.cfg
+        try:
+            from runtime import val_png as V
+            pre = "val_%s" % name
+            title = "template step %d | fwd LNCC mean %.4f, A_J %.4f%s | Delta/s RMS %.4f" % (
+                int(step), metrics.get(pre + "/fwd_lncc_mean", float("nan")),
+                metrics.get(pre + "/fwd_lncc_jacw", float("nan")),
+                (", T_G %.4f" % metrics[pre + "/fwd_lncc_learned"]) if pre + "/fwd_lncc_learned" in metrics else "",
+                metrics.get(pre + "/delta_rms_rel", float("nan")))
+            os.makedirs(cfg.val_png_dir, exist_ok=True)
+            stem = "template" if name == DEFORM else "template_%s" % name
+            path = os.path.join(cfg.val_png_dir, "%s_step%07d.png" % (stem, int(step)))
+            V.write_template_png(path, vols["mean"], vols["jacw"], vols["learned"], vols["delta"], title)
+            self.val_png_paths.append(path)
+        except Exception as e:  # noqa: BLE001  (a PNG must never stop training)
+            print("WARNING step %d: template PNG for %s failed: %r" % (int(step), name, e),
+                  file=sys.stderr, flush=True)
+            if self.logger is not None:
+                self.logger.log_event(int(step), {"event": "val_png_failed", "task": "template_%s" % name,
+                                                  "error": repr(e)})
 
     def _write_val_png(self, task, grp, A, metrics, step):
         """One validation PNG (runtime.val_png). ``task`` is the validation-set name ('rigid',
@@ -2309,6 +2395,7 @@ class Trainer:
                 if task == DEFORM:
                     acc.update({pre + k: res[k] for k in DEFORM_LOSS_KEYS})
                     acc.update({pre + k: res[k] for k in DEFORM_NCC_KEYS if k in res})
+                    acc.update({pre + k: res[k] for k in TPL.TRAIN_LOG_KEYS if k in res})
                     acc.update({"train/grad_norm": res["grad_norm"]})
                     acc.update({pre + k: res[k] for k in DEFORM_DIAG_KEYS})
                     acc.update({pre + k: res[k] for k in DEFORM_CASCADE_DIAG_KEYS if k in res})

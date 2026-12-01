@@ -32,6 +32,11 @@ orientation; built from arrays the Trainer computes with `models.diffeo`):
                        shows 1
     last column        rows 1-2 voxelwise mean, row 3 the label template (argmax of the mean
                        warped one-hot over the whole group), row 4 the mean J
+
+Learned-template figure (learned-template design 13, only with the template on,
+``<run_dir>/val_png/template_step<step:07d>.png``, `write_template_png`): columns mean / A_J /
+T_G / Delta of the validation group's inclusive template, rows the axial / coronal / sagittal
+middle slices.
 """
 import numpy as np
 
@@ -245,3 +250,52 @@ def write_deform_png(path, images, warped, seg_warped, seg_template, jac, title,
     fig = make_deform_figure(panels, title, fold_pct, mean_col=mean_col, labels=labels)
     fig.savefig(path, dpi=DPI)
     return panels, fig
+
+
+# ---------------------------------------------------------------------------- learned template
+TEMPLATE_COL_NAMES = ("mean", "A_J", "T_G", "Delta")
+TEMPLATE_ROW_NAMES = ("axial", "coronal", "sagittal")
+
+
+def orthogonal_slices(vol):
+    """[X, Y, Z(, 1)] -> the three middle slices as display arrays: axial [Y, X] (`axial_display`),
+    coronal [Z, X] (superior up, R on left) and sagittal [Z, Y] (superior up, anterior right)."""
+    v = np.asarray(vol)
+    if v.ndim == 4:
+        v = v[..., 0]
+    cor = v[:, v.shape[1] // 2, :].T[::-1, ::-1]
+    sag = v[v.shape[0] // 2, :, :].T[::-1, :]
+    return [axial_display(v), cor, sag]
+
+
+def write_template_png(path, mean, jacw, learned, delta, title):
+    """Learned-template validation figure (learned-template design 13): columns mean / A_J / T_G /
+    Delta of one validation group's inclusive template, rows the three orthogonal middle slices.
+    Images in the window [0, 1]; Delta in a symmetric diverging window (max |Delta|, >= 1e-6).
+    Returns the figure."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    cols = [orthogonal_slices(x) for x in (mean, jacw, learned, delta)]
+    dmax = max(float(np.max(np.abs(np.asarray(delta)))), 1e-6)
+    n_rows, n_cols = len(TEMPLATE_ROW_NAMES), len(TEMPLATE_COL_NAMES)
+    fig = Figure(figsize=figure_size_in(n_rows, n_cols), dpi=DPI)
+    FigureCanvasAgg(fig)
+    jac_cmap = _colormap(JAC_CMAP)
+    for c, col in enumerate(cols):
+        for r, img in enumerate(col):
+            ax = fig.add_subplot(n_rows, n_cols, r * n_cols + c + 1)
+            if c == 3:
+                ax.imshow(img, cmap=jac_cmap, vmin=-dmax, vmax=dmax, interpolation="nearest")
+            else:
+                ax.imshow(img, cmap="gray", vmin=0.0, vmax=1.0, interpolation="nearest")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if c == 0:
+                ax.set_ylabel(TEMPLATE_ROW_NAMES[r], fontsize=8)
+            if r == 0:
+                ax.set_title(TEMPLATE_COL_NAMES[c] + (" (+-%.3g)" % dmax if c == 3 else ""), fontsize=8)
+    fig.suptitle(title, fontsize=8)
+    fig.subplots_adjust(left=0.06, right=0.99, bottom=0.02, top=1.0 - 0.45 / fig.get_figheight(),
+                        wspace=0.04, hspace=0.12)
+    fig.savefig(path, dpi=DPI)
+    return fig

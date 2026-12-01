@@ -96,6 +96,14 @@ Tasks: rigid, affine (linear) and deform. Passes (exit 0) when:
   - ``--min-task-steps rigid:20,affine:20,deform:80``: per listed task ``min_task_steps_<task>``
     FAILs unless its ``trace_counts`` entry is 1 AND n_task_steps >= the threshold (a task that
     never traced or never ran fails instead of passing the other checks vacuously).
+* learned template (`.agents/tasks/learned-template/design.md` 13, NITs N2-1 / N2-3), automatic
+  (no flag) when config.json has a top-level ``template`` record: ``template_train`` requires
+  every applicable ``train_deform/<key>`` of TEMPLATE_TRAIN_KEYS logged and finite (fwd_ncc,
+  fwd_ncc_signed, fwd_ncc_loss, template_scale, zero_weight_frac; + anchor, delta_rms_rel,
+  delta_max_abs with a head; + fwd_dice with lambda_fwd_dice > 0); ``template_val`` the
+  final-step ``val_deform/fwd_lncc_{mean,jacw}`` (+ ``fwd_lncc_learned`` with a head) finite;
+  INFO ``template_info`` with the first / last window fwd_ncc and delta_rms_rel. train_parts is
+  read from config.json ``args``. Runs without the record check exactly as before.
 INFO lines carry passed=True and the detail prefix 'INFO', so they never change the PASS/FAIL
 tally; they are printed with the label INFO.
 Prints one line per criterion and writes nothing.
@@ -151,6 +159,17 @@ LOSS_SCALE_FLOOR = 1.0
 # synth-contrast (design 5.6): synthetic-step fraction bound and the --min-task-steps syntax.
 SYNTH_FRAC_SIGMAS = 4.0
 MIN_TASK_STEPS_RE = re.compile(r"^(rigid|affine|deform):[0-9]+(,(rigid|affine|deform):[0-9]+)*$")
+# Learned template (learned-template design 13, NITs N2-1 / N2-3): checked automatically when
+# config.json has a top-level 'template' record. TEMPLATE_TRAIN_KEYS mirrors
+# runtime.template.TRAIN_LOG_KEYS (this checker is TF-free and cannot import it; a unit test keeps
+# both tuples equal). A run logs the subset that applies: fwd_dice only with lambda_fwd_dice > 0,
+# anchor / delta_* only with a head.
+TEMPLATE_TRAIN_KEYS = ("fwd_ncc", "fwd_ncc_signed", "fwd_ncc_loss", "fwd_dice", "anchor", "delta_rms_rel",
+                       "delta_max_abs", "template_scale", "zero_weight_frac")
+TEMPLATE_HEAD_TRAIN_KEYS = ("anchor", "delta_rms_rel", "delta_max_abs")
+TEMPLATE_DICE_TRAIN_KEYS = ("fwd_dice",)
+TEMPLATE_VAL_KEYS = ("fwd_lncc_mean", "fwd_lncc_jacw")
+TEMPLATE_VAL_HEAD_KEYS = ("fwd_lncc_learned",)
 
 
 def _f32(x):
@@ -702,6 +721,50 @@ def _check_synth_prob(recs, tasks, p, expect_bn_recal):
     return res
 
 
+def template_train_keys(rec):
+    """train_deform keys a run with config.json ``template`` record ``rec`` must log."""
+    head = rec.get("head", "none") != "none"
+    fdice = float(rec.get("lambda_fwd_dice") or 0.0) > 0
+    return [k for k in TEMPLATE_TRAIN_KEYS
+            if (k not in TEMPLATE_HEAD_TRAIN_KEYS or head) and (k not in TEMPLATE_DICE_TRAIN_KEYS or fdice)]
+
+
+def _check_template(recs, val, cfg):
+    """Learned template (automatic with a config.json ``template`` record): every applicable
+    ``train_deform/<key>`` logged and finite, the final-step ``val_deform/fwd_lncc_{mean,jacw}``
+    (+ ``_learned`` with a head) finite; INFO line with the first / last window delta_rms_rel and
+    fwd_ncc. train_parts is read from config.json args (N2-3)."""
+    rec = cfg.get("template") or {}
+    parts = (cfg.get("args") or {}).get("train_parts", "all")
+    head = rec.get("head", "none") != "none"
+    res = []
+    bad, counts = [], {}
+    series = {}
+    for k in template_train_keys(rec):
+        key = "train_deform/" + k
+        vals = [(r["step"], r["data"][key]) for r in recs if key in r["data"]]
+        counts[k] = len(vals)
+        series[k] = vals
+        if not vals or not all(_finite(v) for _, v in vals):
+            bad.append(k)
+    res.append(("template_train", not bad, "%s, train_parts %s, head %s: %s" % (
+        "all logged and finite" if not bad else "missing/non-finite: %s" % bad, parts, rec.get("head"),
+        ", ".join("%s %d" % kv for kv in counts.items()))))
+    vkeys = ["val_deform/" + k for k in TEMPLATE_VAL_KEYS + (TEMPLATE_VAL_HEAD_KEYS if head else ())]
+    missing = [k for k in vkeys if not _finite(val.get(k))]
+    res.append(("template_val", not missing, "final-step %s" % (
+        "complete: " + ", ".join("%s %s" % (k.split("/", 1)[1], _fmt(val.get(k))) for k in vkeys)
+        if not missing else "missing/non-finite: %s" % missing)))
+
+    def first_last(k):
+        s = series.get(k) or []
+        return "%s -> %s" % (_fmt(s[0][1]), _fmt(s[-1][1])) if s else "n/a"
+
+    res.append(("template_info", True, "INFO first -> last window: fwd_ncc %s, delta_rms_rel %s"
+                % (first_last("fwd_ncc"), first_last("delta_rms_rel") if head else "n/a (no head)")))
+    return res
+
+
 def _check_min_task_steps(recs, tasks_min, trace_counts):
     """--min-task-steps (design 5.6): FAIL unless trace count 1 AND n_task_steps >= threshold."""
     res = []
@@ -827,6 +890,9 @@ def check(run_dir, tasks, steps, expect_best=True, expect_init_weights=None, exp
         res += _check_synth_prob(recs, tasks, float(expect_synth_prob), expect_bn_recal)
     if min_task_steps:
         res += _check_min_task_steps(recs, min_task_steps, tc)
+    cfg_all = _load_config(run_dir)
+    if cfg_all.get("template") is not None:     # learned template: automatic, no flag
+        res += _check_template(recs, val, cfg_all)
     return all(p for _, p, _ in res), res
 
 

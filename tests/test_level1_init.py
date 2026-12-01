@@ -90,7 +90,9 @@ class TestParser(unittest.TestCase):
         a = A.parse_args(self.BASE + ["--level1-init", "/x/r1", "--bn-recal-batches", "0"])   # V-all
         self.assertEqual(a.train_parts, "all")
         a = A.parse_args(self.V0[:-6] + ["--train-parts", "template_head", "--task-ratio", "deform:1",
-                                         "--bn-recal-batches", "0", "--cascade-skip-deform", "4:0,2:0"])
+                                         "--bn-recal-batches", "0", "--cascade-skip-deform", "4:0,2:0",
+                                         "--template-head", "h1", "--lambda-fwd-ncc", "1",
+                                         "--deform-group-size", "4"])
         self.assertEqual(a.train_parts, "template_head")
 
     def test_errors(self):

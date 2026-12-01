@@ -14,7 +14,7 @@ Conventions (binding):
 | Cascade | phi^(k) = phi^(k-1) o exp(v^(k)) -> ``compose(up(u_prev), u_k)``; inverse exp(-v^(k)) o phi^(k-1)^-1 -> ``compose(u_inv_k, up(u_inv_prev))``, up = `upsample_displacement`. |
 | Fine-grid frozen integration | `exp_compose_upsampled(vs, ups, steps)`: each SVF v_k (coarse first) is upsampled ``ups[k]`` times (`upsample_displacement`) to one common grid, integrated there (`exp_and_inverse`) and folded in cascade order (u <- compose(u, u_k), u_inv <- compose(u_inv_k, u_inv)), one image at a time (`tf.map_fn`, parallel_iterations 1; fine-grid-integration plan D3 / D6). |
 | Trilinear x2 | Coarse voxel q at fine 2q + 0.5 (half-pixel, edge replicate); `upsample_displacement(u) = 2 * upsample_trilinear2x(u)`. |
-| Jacobian | det(I + grad u), central differences, interior voxels only: [N, X-2, Y-2, Z-2]. Folding fraction = mean(J <= 0). |
+| Jacobian | det(I + grad u), central differences, interior voxels only: [N, X-2, Y-2, Z-2]. Folding fraction = mean(J <= 0). `jacobian_determinant_full`: the full grid [N, X, Y, Z], one-sided differences at the border (= np.gradient, learned template). |
 | Dtypes | Fields and integration in float32 (float64 kept); float16 inputs are cast to float32; never float16 grids. |
 """
 import tensorflow as tf
@@ -120,6 +120,46 @@ def jacobian_determinant(u):
         hi[a + 1] = slice(2, None)
         lo[a + 1] = slice(None, -2)
         grads.append((u[tuple(hi)] - u[tuple(lo)]) * 0.5)
+
+    def j(c, a):                                   # J[c, a] = delta_ca + d u_c / d x_a
+        g = grads[a][..., c]
+        return g + 1.0 if c == a else g
+
+    return (j(0, 0) * (j(1, 1) * j(2, 2) - j(1, 2) * j(2, 1))
+            - j(0, 1) * (j(1, 0) * j(2, 2) - j(1, 2) * j(2, 0))
+            + j(0, 2) * (j(1, 0) * j(2, 1) - j(1, 1) * j(2, 0)))
+
+
+def _gradient_full(u, axis):
+    """d u / d x_axis on the full grid with `np.gradient` semantics: central differences
+    (u[i+1] - u[i-1]) / 2 inside, one-sided u[1] - u[0] / u[-1] - u[-2] at the borders.
+    ``axis`` is the tensor axis (1, 2 or 3); the extent along it must be >= 2."""
+    n = int(u.shape[axis])
+    if n < 2:
+        raise ValueError("jacobian_determinant_full needs >= 2 voxels along every axis, got %s" % (u.shape,))
+
+    def sl(start, stop):
+        idx = [slice(None)] * 5
+        idx[axis] = slice(start, stop)
+        return u[tuple(idx)]
+
+    first = sl(1, 2) - sl(0, 1)
+    last = sl(n - 1, n) - sl(n - 2, n - 1)
+    if n == 2:
+        return tf.concat([first, last], axis=axis)
+    inner = (sl(2, None) - sl(None, n - 2)) * 0.5
+    return tf.concat([first, inner, last], axis=axis)
+
+
+def jacobian_determinant_full(u):
+    """det(I + grad u) on the full grid: [N, X, Y, Z] (learned-template design section 2).
+
+    Same derivatives as `evaluation.fields.jacobian_det` (np.gradient: central differences
+    inside, one-sided at the border), same cofactor expansion as `jacobian_determinant`."""
+    u = _as_field(u)
+    if u.shape.rank != 5 or u.shape[-1] != 3 or any(d is None for d in u.shape[1:4].as_list()):
+        raise ValueError("u must be [N, X, Y, Z, 3] with static spatial dims, got {}".format(u.shape))
+    grads = [_gradient_full(u, a + 1) for a in range(3)]   # grads[a][..., c] = d u_c / d x_a
 
     def j(c, a):                                   # J[c, a] = delta_ca + d u_c / d x_a
         g = grads[a][..., c]

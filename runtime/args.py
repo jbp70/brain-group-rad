@@ -43,7 +43,16 @@ Pattern from the rigid project's ``runtime/args.py`` (argparse + ``str2bool``). 
   finished level-1 run on top of the --cascade-from level-2 chain (needs --level 1, --cascade-from,
   --bn-recal-batches 0); --train-parts all (default, today) | deform | template_head selects the
   variables the deform step trains (non-'all' needs --level 1, --cascade-from, --level1-init and a
-  deform-only --task-ratio; template_head also no deform stage skip with p > 0).
+  deform-only --task-ratio; template_head also no deform stage skip with p > 0 and --template-head
+  h1).
+* learned template (learned-template design 4 / 5 / 11, NIT N2-3): --template-head none,
+  --template-head-channels 16 (8-16), --template-head-dtype float32 (float16 needs --amp),
+  --lambda-fwd-ncc 0, --lambda-fwd-dice 0, --lambda-template-anchor 0.1, --template-fwd-mode loo
+  (inclusive), --template-jacobian-grad true, --template-reg-chunk 0 (> 0 only with --train-parts
+  template_head). `template_on` = head != none or a forward weight > 0; on needs --level 1,
+  --cascade-from, 'deform' in --task-ratio, --train-parts deform or template_head and a deform group
+  of >= 3 (loo) / >= 2 (inclusive); h1 needs --lambda-fwd-ncc > 0; --lambda-fwd-dice > 0 not with
+  template_head. `template_config_from_args` -> TemplateConfig or None (off: no op, no record).
 * memory knobs (milestone 9, `.agents/tasks/milestone-9/design-m9-phase1.md` §3): --lean-sampler
   false, --lean-losses false, --split-group-conv false, --gradient-checkpointing none ('full'
   added). None is a ModelConfig field; with the defaults levels 4 and 2 are bit-identical.
@@ -105,6 +114,9 @@ import re
 
 from data_loading import params as P
 from models.config import GROUP_CONFIGS, LINEAR_POOLS, ModelConfig
+from models.template_config import (FWD_MODES as TEMPLATE_FWD_MODES, HEAD_DTYPES as TEMPLATE_HEAD_DTYPES,
+                                    HEADS as TEMPLATE_HEADS, HEAD_CHANNELS_RANGE, TemplateConfig,
+                                    TemplateHeadConfig)
 
 SYNTH_LABEL_SET_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -648,6 +660,35 @@ def build_parser():
                    help="run the bnrecal_pre / bnrecal_post validation passes around the BN "
                    "recalibration (default true); false skips them (the recalibration still runs, "
                    "no bn gap metrics are logged)")
+    g = p.add_argument_group("learned template (learned-template design 4 / 5 / 11; all off by default)")
+    g.add_argument("--template-head", default="none", choices=list(TEMPLATE_HEADS),
+                   help="template head: 'none' (default; with --lambda-fwd-ncc > 0 the forward template "
+                   "is the Jacobian-weighted A_J, arm V1) or 'h1' (A_J + Delta from the H1 head, "
+                   "V2 / V3; needs --lambda-fwd-ncc > 0)")
+    g.add_argument("--template-head-channels", type=int, default=16,
+                   help="H1 hidden channels, 8-16 (default 16 = 16,033 parameters)")
+    g.add_argument("--template-head-dtype", default="float32", choices=list(TEMPLATE_HEAD_DTYPES),
+                   help="H1 hidden-layer dtype: float32 (default) or float16 (memory fallback, "
+                   "mixed_float16 hidden convs, float32 output conv; needs --amp true)")
+    g.add_argument("--lambda-fwd-ncc", type=float, default=0.0,
+                   help="weight of the forward template loss mean_i (1 - LNCC(T o psi_i, I_i)) in the "
+                   "level-1 deform step (0 = off; > 0 needs --level 1, --cascade-from, 'deform' in "
+                   "--task-ratio and --train-parts deform or template_head)")
+    g.add_argument("--lambda-fwd-dice", type=float, default=0.0,
+                   help="weight of the optional forward soft Dice of the Jacobian-weighted label "
+                   "template (0 = off; not with --train-parts template_head)")
+    g.add_argument("--lambda-template-anchor", type=float, default=0.1,
+                   help="weight of the head anchor mean (Delta / s)^2 over the support (used only "
+                   "with a head; default 0.1)")
+    g.add_argument("--template-fwd-mode", default="loo", choices=list(TEMPLATE_FWD_MODES),
+                   help="forward template of subject i in training: 'loo' (default, from the other "
+                   "members; needs --deform-group-size >= 3) or 'inclusive' (whole group, >= 2)")
+    g.add_argument("--template-jacobian-grad", type=str2bool, default=True,
+                   help="gradient through the Jacobian weights of A_J (default true); false = "
+                   "stop-gradient on the weights (memory fallback)")
+    g.add_argument("--template-reg-chunk", type=int, default=0,
+                   help="V3 only (--train-parts template_head): images per chunk of the chunked "
+                   "full-resolution eval forward (0 = unchunked, default)")
     g = p.add_argument_group("DALI")
     g.add_argument("--num-threads", type=int, default=4)
     g.add_argument("--prefetch", type=int, default=1)
@@ -894,6 +935,9 @@ def parse_args(argv=None):
             if any(float(p) > 0 for p in pd.values()):
                 parser.error("%s needs no deform stage skip with p > 0 (--cascade-skip-deform %s)"
                              % (tp, args.cascade_skip_deform))
+            if args.template_head != "h1":
+                parser.error("%s needs --template-head h1 (it trains the head only)" % tp)
+    _check_template_args(parser, args, cascade, deform)
     if not (0.0 < args.p_pair <= 1.0):
         parser.error("--p-pair must be in (0, 1], got %r" % args.p_pair)
     if not (0.0 < args.p_pdice <= 1.0):
@@ -1091,7 +1135,81 @@ def train_config_from_args(args):
                        task_start_steps=dict(getattr(args, "task_start_steps_parsed", {})),
                        task_start_ramp_steps=int(getattr(args, "task_start_ramp_steps", 0)),
                        synth=synth_config_from_args(args),
-                       train_parts=getattr(args, "train_parts", "all"))
+                       train_parts=getattr(args, "train_parts", "all"),
+                       template=template_config_from_args(args))
+
+
+def template_on(args):
+    """Learned template on (review NIT N2-3): --template-head != none or --lambda-fwd-ncc > 0 or
+    --lambda-fwd-dice > 0. Missing fields (older config.json Namespaces) count as off."""
+    return (getattr(args, "template_head", "none") != "none"
+            or float(getattr(args, "lambda_fwd_ncc", 0.0)) > 0
+            or float(getattr(args, "lambda_fwd_dice", 0.0)) > 0)
+
+
+def template_config_from_args(args):
+    """`models.template_config.TemplateConfig` from the template flags, or None when the template
+    is off (default; `template_on`). The H1 head config takes channels / dtype from the flags and
+    seed = --seed."""
+    if not template_on(args):
+        return None
+    head = getattr(args, "template_head", "none")
+    head_cfg = None
+    if head == "h1":
+        head_cfg = TemplateHeadConfig(channels=int(getattr(args, "template_head_channels", 16)),
+                                      dtype=getattr(args, "template_head_dtype", "float32"),
+                                      seed=int(getattr(args, "seed", 0)))
+    return TemplateConfig(head=head, head_config=head_cfg,
+                          lambda_fwd_ncc=float(getattr(args, "lambda_fwd_ncc", 0.0)),
+                          lambda_fwd_dice=float(getattr(args, "lambda_fwd_dice", 0.0)),
+                          lambda_anchor=float(getattr(args, "lambda_template_anchor", 0.1)),
+                          fwd_mode=getattr(args, "template_fwd_mode", "loo"),
+                          jacobian_grad=bool(getattr(args, "template_jacobian_grad", True)),
+                          train_parts=getattr(args, "train_parts", "all"),
+                          reg_chunk=int(getattr(args, "template_reg_chunk", 0)))
+
+
+def template_record_from_args(args):
+    """The config.json ``template`` record (design 6.3) or None when the template is off."""
+    cfg = template_config_from_args(args)
+    return None if cfg is None else cfg.to_record()
+
+
+def _check_template_args(parser, args, cascade, deform):
+    """Learned-template flag rules (design 11, NIT N2-3; parser.error = exit 2 before TF)."""
+    lo, hi = HEAD_CHANNELS_RANGE
+    if not lo <= args.template_head_channels <= hi:
+        parser.error("--template-head-channels must be in [%d, %d], got %d" % (lo, hi, args.template_head_channels))
+    if args.template_head_dtype == "float16" and not args.amp:
+        parser.error("--template-head-dtype float16 needs --amp true")
+    for flag, v in (("--lambda-fwd-ncc", args.lambda_fwd_ncc), ("--lambda-fwd-dice", args.lambda_fwd_dice),
+                    ("--lambda-template-anchor", args.lambda_template_anchor)):
+        if not (math.isfinite(v) and v >= 0):
+            parser.error("%s must be finite and >= 0, got %r" % (flag, v))
+    if args.template_reg_chunk < 0:
+        parser.error("--template-reg-chunk must be >= 0 (0 = unchunked), got %d" % args.template_reg_chunk)
+    if args.template_reg_chunk > 0 and args.train_parts != "template_head":
+        parser.error("--template-reg-chunk > 0 needs --train-parts template_head")
+    if args.template_head == "h1" and not args.lambda_fwd_ncc > 0:
+        parser.error("--template-head h1 needs --lambda-fwd-ncc > 0 (the head gets no gradient otherwise)")
+    if not template_on(args):
+        return
+    what = "the learned template (--template-head / --lambda-fwd-ncc / --lambda-fwd-dice)"
+    if args.level != 1:
+        parser.error("%s needs --level 1, got --level %d" % (what, args.level))
+    if not cascade:
+        parser.error("%s needs --cascade-from" % what)
+    if not deform:
+        parser.error("%s needs 'deform' in --task-ratio" % what)
+    if args.train_parts not in ("deform", "template_head"):
+        parser.error("%s needs --train-parts deform or template_head, got %s" % (what, args.train_parts))
+    if args.lambda_fwd_dice > 0 and args.train_parts == "template_head":
+        parser.error("--lambda-fwd-dice > 0 is not available with --train-parts template_head (the "
+                     "forward Dice gives the head no gradient)")
+    need = 3 if args.template_fwd_mode == "loo" else 2
+    if args.deform_group_size < need:
+        parser.error("--template-fwd-mode %s needs --deform-group-size >= %d, got %d"
+                     % (args.template_fwd_mode, need, args.deform_group_size))
 
 
 def synth_config_from_args(args):

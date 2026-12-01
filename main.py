@@ -77,6 +77,15 @@ top-level ``synth`` record (``dataclasses.asdict`` of the `SynthConfig`); defaul
 no ``synth`` record (config.json ``args`` still lists the synth_* defaults). Resume:
 `_check_synth_config` (a missing record = off; off/off OK, any other difference -> SystemExit).
 
+Learned template (`.agents/tasks/learned-template/design.md` 5 / 6.3, NIT N2-3): when
+`A.template_on(args)` (--template-head h1 or a --lambda-fwd-* weight > 0) the Trainer gets the
+`runtime.args.template_config_from_args` TemplateConfig; with --template-head h1 main.py builds
+``models.template_head.TemplateHead(head_config)`` after the model and before the Trainer, passes
+it as ``template_head=`` and adds the run-checkpoint key ``template_head`` (absent without a
+head). config.json gets the top-level ``template`` record (`TemplateConfig.to_record`) only when
+the template is on. Resume: `_check_template_config` (missing record = off; off/off OK; any other
+difference -> SystemExit naming both records). Startup line 'template: head ...' unless --quiet.
+
 Order: parse args (no TF) -> DALI check (unless overfit mode) -> configure_tf_precision() (TF32
 off, memory growth) -> seeds -> mixed_float16 / XLA flags -> [cascade: fresh/resume decision,
 source check] -> data -> model -> [cascade: frozen stage] -> optimizer -> run dir, logger,
@@ -419,8 +428,18 @@ def main(argv=None):
     logger = RunLogger(paths, backend=args.log_backend, tensorboard=True, quiet=args.quiet)
     if l1_bn is not None and l1_bn["freeze"]:
         model.set_bn_stats_frozen(True)          # inherited freeze, before the steps are traced
+    # Learned template (learned-template design 5 / 6.3): the head is a separate model, built
+    # (all variables created) before the Trainer traces any step and before any restore.
+    template_cfg = train_cfg.template
+    template_head = None
+    if template_cfg is not None:
+        if template_cfg.head == "h1":
+            from models.template_head import TemplateHead
+            template_head = TemplateHead(template_cfg.head_config)
+        if not args.quiet:
+            print(_template_line(template_cfg, template_head))
     trainer = Trainer(model, optimizer, sources, S, train_cfg, logger=logger, val_sets=val_sets,
-                      controls=controls, cascade=frozen)
+                      controls=controls, cascade=frozen, template_head=template_head)
     # Deform + linear: a second best file on the deform metric (ckpt/best keeps the linear rule).
     extra_best = ({name: os.path.join(paths["root"], "ckpt", "best_%s" % name) for name in trainer.extra_best}
                   or None)
@@ -428,6 +447,8 @@ def main(argv=None):
     if frozen is not None:
         # Cascade runs only: frozen_stage (level 2) or frozen_stage_4 / frozen_stage_2 (level 1).
         ckpt_extra = dict(ckpt_extra, **frozen.checkpoint_extra())
+    if template_head is not None:
+        ckpt_extra = dict(ckpt_extra, template_head=template_head)   # key absent without a head
     trainer.checkpoint = C.RunCheckpoint(paths["ckpt_last"], paths["ckpt_best"], model, optimizer,
                                          trainer.step, extra=ckpt_extra, extra_best=extra_best)
     resumed, opt_changed = False, None
@@ -438,6 +459,7 @@ def main(argv=None):
         C.check_config_compatible(paths["config"], model_cfg)
         _check_intensity_aug_device(paths["config"], args)
         _check_synth_config(paths["config"], args)
+        _check_template_config(paths["config"], args)
         opt_changed = _check_optimizer(paths["config"], args)
         resumed = trainer.checkpoint.restore_last()
     config_extra = {"param_counts": dict(counts), "data": data_desc, "init_weights": init_info}
@@ -445,6 +467,9 @@ def main(argv=None):
     synth_cfg = A.synth_config_from_args(args)
     if synth_cfg is not None:
         config_extra["synth"] = dataclasses.asdict(synth_cfg)
+    # Learned template (design 6.3, NIT N2-3): the record only when the template is on.
+    if template_cfg is not None:
+        config_extra["template"] = A.template_record_from_args(args)
     # Retrain-prereqs design 2.2: optimizer record (sgdw / adamw only; always rebuilt from the
     # current flags, so it describes the latest segment of a resumed run).
     opt_rec = _optimizer_record(args, optimizer, trainer.train_variables)
@@ -753,6 +778,39 @@ def _check_synth_config(config_path, args):
                          "or start a new --run-name"
                          % ("off" if cur is None else cur, "off" if saved is None else saved,
                             config_path))
+
+
+def _check_template_config(config_path, args):
+    """Resume guard (learned-template design 6.3): SystemExit if the learned-template setting
+    differs from the run's saved config.json ``template`` record (a head adds the template_head
+    checkpoint key; the weights / mode change the objective). A missing record means off (default
+    runs and runs before the option); off/off is OK; any other difference exits naming both."""
+    if not os.path.exists(config_path):
+        return
+    with open(config_path) as f:
+        saved = json.load(f).get("template")
+    cur = A.template_record_from_args(args)
+    if cur is not None:
+        cur = json.loads(json.dumps(cur))
+    if saved is None and cur is None:
+        return
+    if saved != cur:
+        raise SystemExit("main.py: the learned-template setting %s differs from the run's saved "
+                         "config.json template record %s in %s; resume with the saved --template-* / "
+                         "--lambda-fwd-* flags or start a new --run-name"
+                         % ("off" if cur is None else cur, "off" if saved is None else saved, config_path))
+
+
+def _template_line(cfg, head):
+    """Startup line of a run with the learned template on (printed unless --quiet)."""
+    if head is None:
+        h = "none"
+    else:
+        hc = cfg.head_config
+        h = "h1 (%d ch, %s, %d params)" % (hc.channels, hc.dtype, int(head.count_params()))
+    return ("template: head %s, lambda fwd ncc %g / dice %g / anchor %g, mode %s, jacobian grad %s, "
+            "train parts %s" % (h, cfg.lambda_fwd_ncc, cfg.lambda_fwd_dice, cfg.lambda_anchor, cfg.fwd_mode,
+                                str(cfg.jacobian_grad).lower(), cfg.train_parts))
 
 
 def _check_optimizer(config_path, args, logger=None):

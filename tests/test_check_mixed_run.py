@@ -876,5 +876,71 @@ class TestSynthContrast(CheckMixedRunCase):
         self.assertIn("--min-task-steps must look like", err.getvalue())
 
 
+def template_record(head="h1", fdice=0.0, parts="deform"):
+    """config.json ``template`` record of a learned-template run (design 6.3)."""
+    return {"version": 1, "head": head, "head_config": None, "lambda_fwd_ncc": 1.0, "lambda_fwd_dice": fdice,
+            "lambda_anchor": 0.1, "fwd_mode": "loo", "jacobian_grad": True, "train_parts": parts,
+            "reg_chunk": 0, "atlas_default": "learned" if head == "h1" else "jacw"}
+
+
+class TestTemplate(CheckMixedRunCase):
+    """Learned template (design 13, NITs N2-1 / N2-3): automatic checks with a template record."""
+
+    def make(self, name, rec, train_keys, val_keys, parts="deform"):
+        extra = {"train_deform/" + k: 0.5 for k in train_keys}
+        val = {"val_deform/" + k: 0.7 for k in val_keys}
+        cfg = {"args": {"train_parts": parts}}
+        if rec is not None:
+            cfg["template"] = rec
+        return self.run_dir(name, ["deform"], config=cfg, train_extra=extra, val_overrides=val)
+
+    def details(self, res):
+        return dict((n, (p, x)) for n, p, x in res)
+
+    def test_head_run_passes_and_missing_key_fails(self):
+        keys = ["fwd_ncc", "fwd_ncc_signed", "fwd_ncc_loss", "template_scale", "zero_weight_frac", "anchor",
+                "delta_rms_rel", "delta_max_abs"]
+        self.assertEqual(sorted(cmr.template_train_keys(template_record())), sorted(keys))
+        d = self.make("v2", template_record(), keys, ["fwd_lncc_mean", "fwd_lncc_jacw", "fwd_lncc_learned"])
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertTrue(ok, self.failed(res))
+        det = self.details(res)
+        self.assertIn("all logged and finite", det["template_train"][1])
+        self.assertIn("INFO", det["template_info"][1])
+        self.assertIn("delta_rms_rel 0.5 -> 0.5", det["template_info"][1])
+        d = self.make("v2miss", template_record(), keys[:-1], ["fwd_lncc_mean", "fwd_lncc_jacw", "fwd_lncc_learned"])
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertEqual(self.failed(res), ["template_train"])
+        self.assertIn("delta_max_abs", self.details(res)["template_train"][1])
+        d = self.make("v2val", template_record(), keys, ["fwd_lncc_mean", "fwd_lncc_jacw"])
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertEqual(self.failed(res), ["template_val"])
+
+    def test_v1_and_fdice_and_v3_keys(self):
+        base = ["fwd_ncc", "fwd_ncc_signed", "fwd_ncc_loss", "template_scale", "zero_weight_frac"]
+        self.assertEqual(cmr.template_train_keys(template_record("none")), base)
+        self.assertEqual(sorted(cmr.template_train_keys(template_record("none", fdice=1.0))),
+                         sorted(base + ["fwd_dice"]))
+        d = self.make("v1", template_record("none"), base, ["fwd_lncc_mean", "fwd_lncc_jacw"])
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertTrue(ok, self.failed(res))
+        d = self.make("v1fd", template_record("none", fdice=1.0), base, ["fwd_lncc_mean", "fwd_lncc_jacw"])
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertEqual(self.failed(res), ["template_train"])
+        keys = cmr.template_train_keys(template_record(parts="template_head"))
+        d = self.make("v3", template_record(parts="template_head"), keys,
+                      ["fwd_lncc_mean", "fwd_lncc_jacw", "fwd_lncc_learned"], parts="template_head")
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertTrue(ok, self.failed(res))
+        self.assertIn("train_parts template_head", self.details(res)["template_train"][1])
+
+    def test_no_record_unaffected(self):
+        d = self.make("v0", None, [], [])
+        ok, res = cmr.check(d, ["deform"], STEPS)
+        self.assertTrue(ok, self.failed(res))
+        self.assertFalse([n for n, _, _ in res if n.startswith("template")])
+
+
+
 if __name__ == "__main__":
     unittest.main()
