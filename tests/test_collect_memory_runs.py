@@ -162,6 +162,36 @@ class TestCollectMemoryRuns(unittest.TestCase):
         _, recs, _ = self.collect()
         self.assertEqual(len(recs["long"]["error"]), CM.ERROR_MAX_CHARS)
 
+    def test_gpu_poll_flag(self):
+        """learned-template FEAT-005: --gpu-poll adds the poll / TF-limit fields; without it the JSON
+        is byte-identical to a run that never had them (records unchanged)."""
+        self.make_run("v2", args={"filters": None, "decoder_widths": None, "gpu_memory_limit_mb": 43500})
+        with open(os.path.join(self.runs, "v2", "gpu_poll.csv"), "w") as f:
+            f.write("2026/11/30 10:00:00.000, 1200, 49152\nnot a line\n2026/11/30 10:00:05.000, 46000, 49152\n"
+                    "2026/11/30 10:00:10.000, x, 49152\n2026/11/30 10:00:15.000, 30000, 49152\n")
+        self.make_run("v0")                              # no poll file, no limit in args
+        self.add_row("v2", 0, widths="d12hs")
+        self.add_row("v0", 0, widths="d12hs")
+        out = os.path.join(self.tmp, "out", "fp32_width_memory.json")
+        res, recs, _ = self.collect()
+        with open(out, "rb") as f:
+            plain = f.read()
+        for r in recs.values():
+            for k in ("poll_max_used_mib", "poll_total_mib", "poll_min_free_mib", "gpu_memory_limit_mb"):
+                self.assertNotIn(k, r)
+        # the flag-off JSON equals the records dumped without any poll key
+        self.assertEqual(plain.decode(), json.dumps(res, indent=1))
+        res2, recs2, table2 = self.collect("--gpu-poll")
+        r = recs2["v2"]
+        self.assertEqual((r["poll_max_used_mib"], r["poll_total_mib"], r["poll_min_free_mib"],
+                          r["gpu_memory_limit_mb"]), (46000, 49152, 49152 - 46000, 43500))
+        r0 = recs2["v0"]
+        self.assertEqual((r0["poll_max_used_mib"], r0["poll_total_mib"], r0["poll_min_free_mib"],
+                          r0["gpu_memory_limit_mb"]), (None, None, None, None))
+        for name in ("v2", "v0"):                        # every other field as without the flag
+            self.assertEqual({k: v for k, v in recs2[name].items() if not k.startswith(("poll_", "gpu_memory"))},
+                             recs[name])
+
     def test_missing_status_file(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):

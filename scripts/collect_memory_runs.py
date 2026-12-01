@@ -29,6 +29,13 @@ BFC allocator warning "ran out of memory trying to allocate ... this is not a fa
 
 Writes {"job": ..., "skip_steps": k, "records": [...]} (indent 1) and prints a fixed-width table.
 Exit code 2 if the status file is missing, else 0.
+
+--gpu-poll (opt-in; learned-template memory job slurm/template_memory.sh, design 7 / 15.1): every
+record also gets poll_max_used_mib (max memory.used), poll_total_mib (memory.total), poll_min_free_mib
+(min memory.total - memory.used) from <runs>/<name>/gpu_poll.csv (host nvidia-smi poll, lines
+'timestamp, used, total' in MiB; malformed lines skipped; nulls when the file is missing or has no
+valid line) and gpu_memory_limit_mb (config.json args.gpu_memory_limit_mb; null when absent).
+Without the flag the records and the JSON are exactly as before.
 """
 import argparse
 import json
@@ -134,6 +141,36 @@ def last_error(log_text):
     return err
 
 
+def read_gpu_poll(path):
+    """(max used, total, min free) MiB of a gpu_poll.csv ('timestamp, used, total' per line;
+    malformed lines skipped); (None, None, None) without a valid line."""
+    used_max, total_max, free_min = None, None, None
+    if not os.path.isfile(path):
+        return used_max, total_max, free_min
+    with open(path, errors="replace") as f:
+        for ln in f:
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) < 3:
+                continue
+            used, total = _int(parts[1]), _int(parts[2])
+            if used is None or total is None or total <= 0:
+                continue
+            used_max = used if used_max is None else max(used_max, used)
+            total_max = total if total_max is None else max(total_max, total)
+            free = total - used
+            free_min = free if free_min is None else min(free_min, free)
+    return used_max, total_max, free_min
+
+
+def poll_fields(row, runs):
+    """--gpu-poll record fields of one status row (module docstring)."""
+    run_dir = os.path.join(runs, row["name"])
+    used, total, free = read_gpu_poll(os.path.join(run_dir, "gpu_poll.csv"))
+    args = (read_json(os.path.join(run_dir, "config.json")) or {}).get("args") or {}
+    return {"poll_max_used_mib": used, "poll_total_mib": total, "poll_min_free_mib": free,
+            "gpu_memory_limit_mb": args.get("gpu_memory_limit_mb")}
+
+
 def collect_row(row, runs, skip_steps):
     name = row["name"]
     run_dir = os.path.join(runs, name)
@@ -201,11 +238,18 @@ def main(argv=None):
     p.add_argument("--out", required=True, help="output JSON path")
     p.add_argument("--skip-steps", type=int, default=2, help="steps <= this are excluded from step times")
     p.add_argument("--job", default=None, help="job id stored in the JSON")
+    p.add_argument("--gpu-poll", action="store_true",
+                   help="also read <runs>/<name>/gpu_poll.csv and config.json args.gpu_memory_limit_mb")
     a = p.parse_args(argv)
     if not os.path.isfile(a.status):
         print("ERROR: status file %s not found" % a.status, file=sys.stderr)
         return 2
-    records = [collect_row(row, a.runs, a.skip_steps) for row in read_status(a.status)]
+    records = []
+    for row in read_status(a.status):
+        rec = collect_row(row, a.runs, a.skip_steps)
+        if a.gpu_poll:
+            rec.update(poll_fields(row, a.runs))
+        records.append(rec)
     out_dir = os.path.dirname(os.path.abspath(a.out))
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)

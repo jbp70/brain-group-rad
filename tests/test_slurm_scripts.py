@@ -3,6 +3,7 @@ slurm/m8_level2_cascade.sh, `bash -n`, and stub runs (stub `singularity` / `nvid
 first on PATH, every path redirected into a temp dir through the scripts' env overrides).
 Stdlib only (no TF); the bash parts are skipped when bash is missing.
 """
+import json
 import os
 import re
 import shutil
@@ -46,7 +47,8 @@ RECIPE_ENV = ("GRAD_BALANCE", "BN_RECAL_BATCHES", "BN_RECAL_FREEZE", "SKIP_PROB"
               "NORM", "GROUP_CONFIG", "DEFORM_START", "DEFORM_RAMP", "CURRICULUM", "CURRICULUM_RAMP", "G_START",
               "G_RAMP", "G_ROT", "G_TRANS", "LR", "WD", "OPTIMIZER", "TASK_RATIO", "MAX_PAIRS", "LOWRES_METHOD",
               "VAL_GROUP_SIZE", "GPU_POLL", "MIN_TASK_STEPS", "PROJECT_STEPS", "PROJECT_VAL_EVERY",
-              "DEFORM_WARMUP_STEP", "LEVEL1_INIT", "TRAIN_PARTS")
+              "DEFORM_WARMUP_STEP", "LEVEL1_INIT", "TRAIN_PARTS", "EVAL_EXTRA", "SKIP_DEFORM", "SKIP_LINEAR",
+              "NAMES", "BASELINES", "ARMS", "SUBSETS", "ROOT", "DETAIL", "DECOMP", "WORKERS")
 
 
 def _read(path):
@@ -2702,6 +2704,468 @@ class TestCascadeAblationKnobs(unittest.TestCase):
         r = self.run_cascade(stubs=False, GROUP_ARGS="")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("EXTRA_ARGS=--lambda-smooth 2", self.calls()[0])
+
+
+LT_MEM = os.path.join(REPO, "slurm", "template_memory.sh")
+LT_EVAL = os.path.join(REPO, "slurm", "template_eval_arm.sh")
+LT_NCP = os.path.join(REPO, "slurm", "template_ncurve_predict.sh")
+LT_NCE = os.path.join(REPO, "slurm", "template_ncurve_eval.sh")
+LT_B = "--group-config B --lambda-smooth 15"
+LT_H = "--template-head h1 --lambda-fwd-ncc 1 --lambda-template-anchor 0.1"
+
+
+def _sbatch_lines(text):
+    return [ln for ln in text.splitlines() if ln.startswith("#SBATCH ")]
+
+
+def _stub_bin(tmp, log):
+    """bin dir with a singularity stub ('|'-joined args per call; STUB_WRITE_CKPT=1: a main.py run
+    writes ckpt/last/checkpoint) and no-op nvidia-smi / git."""
+    bindir = os.path.join(tmp, "bin")
+    os.makedirs(bindir)
+    body = ('#!/bin/bash\nprintf "%%s|" "$@" >> "%s"\nprintf "\\n" >> "%s"\nres=""; run=""\n'
+            'while [ $# -gt 0 ]; do case "$1" in --results) res="$2";; --run-name) run="$2";; esac; shift; done\n'
+            'if [ -n "$run" ] && [ "${STUB_WRITE_CKPT:-}" = 1 ]; then\n'
+            '  mkdir -p "$res/$run/ckpt/last"; echo x > "$res/$run/ckpt/last/checkpoint"\nfi\nexit 0\n' % (log, log))
+    for name, text in (("singularity", body), ("nvidia-smi", "#!/bin/sh\nexit 0\n"), ("git", "#!/bin/sh\nexit 0\n")):
+        p = os.path.join(bindir, name)
+        with open(p, "w") as f:
+            f.write(text)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return bindir
+
+
+@unittest.skipIf(BASH is None, "bash not available")
+class TestTemplateMemory(unittest.TestCase):
+    """learned-template FEAT-005 (design 7, 15.1; Jay's Q8 order): slurm/template_memory.sh."""
+    ORDER = ["v3_n16_c4", "v3_n12_c4", "v3_n8", "v0", "v2", "v2_lim43500", "v2_fp16", "v2_c8", "v2_fp16_c8",
+             "v1", "v2_fdice", "v2_nojacgrad"]
+    HEADS = {"v0": "none", "v1": "none", "v2_fp16": "fp16c16", "v2_c8": "fp32c8", "v2_fp16_c8": "fp16c8"}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="slurm_ltmem_")
+        self.log = os.path.join(self.tmp, "calls.log")
+        bindir = _stub_bin(self.tmp, self.log)
+        self.r2 = os.path.join(self.tmp, "results", "r2_v3_gB", "ckpt", "last")
+        self.r1 = os.path.join(self.tmp, "results", "r1_v3_gB", "ckpt", "last")
+        for d in (self.r2, self.r1):
+            os.makedirs(d)
+        env = {k: v for k, v in os.environ.items() if k not in RECIPE_ENV + ("CUDA_VISIBLE_DEVICES", "LEVEL1_INIT")}
+        env.update(PATH=bindir + os.pathsep + os.environ.get("PATH", ""), PROJ=self.tmp, REPO=REPO,
+                   SIF=os.path.join(self.tmp, "x.sif"), SCRATCH_ROOT=os.path.join(self.tmp, "scratch"))
+        self.env = env
+        self.out = os.path.join(self.tmp, "scratch", "lt_mem", "manual")
+        self.runs = os.path.join(self.out, "runs")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_mem(self, **extra):
+        env = dict(self.env)
+        for k, v in extra.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        r = subprocess.run([BASH, LT_MEM], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, stdin=subprocess.DEVNULL)
+        calls = _read(self.log).splitlines() if os.path.exists(self.log) else None
+        return r, calls
+
+    def configs(self, stdout):
+        return [tuple(ln[len("CONFIG "):].split(": ", 1)) for ln in stdout.splitlines() if ln.startswith("CONFIG ")]
+
+    def test_header(self):
+        text = _read(LT_MEM)
+        self.assertNotIn("\r", text)
+        self.assertTrue(all(ord(c) < 128 for c in text))
+        self.assertNotIn("entre", text.lower())
+        for line in ("#SBATCH --job-name=bgr-lt-mem", "#SBATCH -A qtim", "#SBATCH -p rtx8000", "#SBATCH --gpus=1",
+                     "#SBATCH -N 1", "#SBATCH --ntasks-per-node=1", "#SBATCH --cpus-per-task=3",
+                     "#SBATCH --mem=128G", "#SBATCH --time=08:00:00",
+                     "#SBATCH --output=%s/%%x-%%j.out" % LOGS, "#SBATCH --error=%s/%%x-%%j.err" % LOGS):
+            self.assertIn(line + "\n", text)
+        self.assertEqual(len(_sbatch_lines(text)), 11)
+        for k in ("set -uo pipefail\n", SIF, "</dev/null", "DO NOT submit without Jay's approval", "at most two active jobs",
+                  "sbatch --job-name=bgr-lt-mem --time=08:00:00 slurm/template_memory.sh", "timeout -k 60",
+                  "collect_memory_runs.py --gpu-poll", "template_memory_select.py", "TIME_BUDGET_S",
+                  "PASS(r, limit)", "v2_lim43500", "BGR_DRY_RUN=1"):
+            self.assertIn(k, text, k)
+
+    def test_dry_run_configs(self):
+        import shlex
+        from runtime import args as A
+        r, calls = self.run_mem(BGR_DRY_RUN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(calls)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "scratch")))
+        configs = self.configs(r.stdout)
+        self.assertEqual([n for n, _ in configs], self.ORDER)
+        common = {"DATA": os.path.join(self.tmp, "data", "npy_v3"), "CASCADE_FROM": self.r2, "LEVEL1_INIT": self.r1,
+                  "TASK_RATIO": "deform:1", "BN_RECAL_BATCHES": "0", "LR": "1e-4", "WD": "1e-1", "WARMUP": "200",
+                  "VAL_GROUP_SIZE": "4", "RESULTS": self.runs, "STEPS": "16", "VAL_EVERY": "8", "CKPT_EVERY": "0",
+                  "PROJECT_STEPS": "16"}
+        extra = {"v3_n16_c4": LT_B + " " + LT_H + " --template-reg-chunk 4",
+                 "v3_n12_c4": LT_B + " " + LT_H + " --template-reg-chunk 4", "v3_n8": LT_B + " " + LT_H,
+                 "v0": LT_B, "v2": LT_B + " " + LT_H, "v2_lim43500": LT_B + " " + LT_H,
+                 "v2_fp16": LT_B + " " + LT_H + " --template-head-dtype float16",
+                 "v2_c8": LT_B + " " + LT_H + " --template-head-channels 8",
+                 "v2_fp16_c8": LT_B + " " + LT_H + " --template-head-dtype float16 --template-head-channels 8",
+                 "v1": LT_B + " --lambda-fwd-ncc 1", "v2_fdice": LT_B + " " + LT_H + " --lambda-fwd-dice 1",
+                 "v2_nojacgrad": LT_B + " " + LT_H + " --template-jacobian-grad false"}
+        for name, cmd in configs:
+            with self.subTest(name):
+                words = shlex.split(cmd)
+                self.assertEqual(words[-2:], ["bash", "slurm/r_level1.sh"])
+                env = dict(w.split("=", 1) for w in words[:-2])
+                want = dict(common, RUN_NAME=name, EXTRA_ARGS=extra[name])
+                if name.startswith("v3_"):
+                    want.update(TRAIN_PARTS="template_head", DEFORM_N=name[3:].split("_")[0][1:],
+                                SKIP_DEFORM="4:0,2:0")
+                else:
+                    want["TRAIN_PARTS"] = "deform"
+                if name == "v2_lim43500":
+                    want["TF_MEM_LIMIT_MB"] = "43500"
+                self.assertEqual(env, want)
+                # the env reproduces an r_level1.sh recipe that parses with the expected values
+                full = dict(self.env, **env)
+                full["BGR_DRY_RUN"] = "1"
+                d = subprocess.run([BASH, R_LEVEL1], env=full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   universal_newlines=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(d.returncode, 0, d.stderr)
+                main = [ln for ln in d.stdout.splitlines() if ln.startswith("MAIN: python main.py ")]
+                parts = [ln for ln in d.stdout.splitlines() if ln.startswith("PARTS: ")]
+                self.assertEqual((len(main), len(parts)), (1, 1), d.stdout)
+                a = A.parse_args(main[0].split()[3:])
+                self.assertEqual((a.level, a.run_name, a.level1_init, a.cascade_from, a.bn_recal_batches),
+                                 (1, name, self.r1, self.r2, 0))
+                self.assertEqual(a.train_parts, want["TRAIN_PARTS"])
+                self.assertEqual(a.deform_group_size, int(want.get("DEFORM_N", "4")))
+                self.assertEqual(a.gpu_memory_limit_mb, 43500 if name == "v2_lim43500" else 42500)
+                self.assertEqual((a.lr, a.weight_decay, a.warmup_steps, a.val_group_size), (1e-4, 0.1, 200, 4))
+                self.assertEqual(A.template_on(a), name != "v0")
+                self.assertEqual(a.template_head, "none" if name in ("v0", "v1") else "h1")
+                self.assertEqual(a.template_reg_chunk, 4 if name.endswith("_c4") else 0)
+                self.assertEqual(a.lambda_fwd_dice, 1.0 if name == "v2_fdice" else 0.0)
+                self.assertEqual(a.template_jacobian_grad, name != "v2_nojacgrad")
+                self.assertEqual(a.template_head_dtype, "float16" if "fp16" in name else "float32")
+                self.assertEqual(a.template_head_channels, 8 if name.endswith("c8") else 16)
+                self.assertEqual(a.lambda_smooth, 15.0)
+                if name.startswith("v3_"):
+                    self.assertTrue(all(float(p) == 0 for p in a.cascade_skip_stage_parsed["deform"].values()))
+                else:
+                    self.assertEqual(a.cascade_skip_deform, "4:0.15,2:0.15")
+
+    def test_only_and_guards(self):
+        r, _ = self.run_mem(BGR_DRY_RUN="1", ONLY="v2,v0,v3_n8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([n for n, _ in self.configs(r.stdout)], ["v3_n8", "v0", "v2"])     # list order kept
+        # the dry run does not need the checkpoints; the real run does
+        missing = os.path.join(self.tmp, "missing")
+        r, _ = self.run_mem(BGR_DRY_RUN="1", CASCADE_FROM=missing, LEVEL1_INIT=missing)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for extra in (dict(ONLY="v2,v9"), dict(STEPS="abc"), dict(CONFIG_TIMEOUT="0"), dict(TIME_BUDGET_S="x")):
+            for dry in ("1", None):
+                with self.subTest(extra=extra, dry=dry):
+                    r, calls = self.run_mem(BGR_DRY_RUN=dry, **extra)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIsNone(calls)
+                    self.assertIn("ERROR", r.stderr)
+                    self.assertFalse(os.path.exists(os.path.join(self.tmp, "scratch")))
+        for extra, msg in ((dict(CASCADE_FROM=missing), "neither a checkpoint directory nor a prefix"),
+                           (dict(LEVEL1_INIT=missing), "neither a checkpoint directory nor a prefix"),
+                           (dict(REPO=os.path.join(self.tmp, "norepo")), "r_level1.sh not found")):
+            r, calls = self.run_mem(**extra)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIsNone(calls)
+            self.assertIn(msg, r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "scratch")))
+        r, _ = self.run_mem(BGR_DRY_RUN="1", REPO=os.path.join(self.tmp, "norepo"))     # dry run: no REPO needed
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.configs(r.stdout)), 12)
+
+    def test_stub_run(self):
+        r, calls = self.run_mem(STUB_WRITE_CKPT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 14, calls)             # 12 main.py runs + collector + selector
+        for c, name in zip(calls[:12], self.ORDER):
+            self.assertTrue(c.startswith("exec|--nv|-B|/scratch|-B|/autofs|-B|/cluster|-B|/space|-B|/vast|%s|"
+                                         "python|main.py|" % os.path.join(self.tmp, "x.sif")), c)
+            self.assertIn("|--run-name|%s|" % name, c)
+            self.assertIn("|--level1-init|%s|" % self.r1, c)
+            self.assertTrue(os.path.isfile(os.path.join(self.runs, name, "gpu_poll.csv")))
+            self.assertFalse(os.path.exists(os.path.join(self.runs, name, "ckpt")))     # deleted
+        self.assertIn("|--gpu-memory-limit-mb|43500|", calls[5])
+        self.assertIn("scripts/collect_memory_runs.py|--gpu-poll|", calls[12])
+        for seq in ("|--status|%s|" % os.path.join(self.out, "status.tsv"), "|--runs|%s|" % self.runs,
+                    "|--out|%s|" % os.path.join(self.out, "template_memory.json"), "|--job|manual|"):
+            self.assertIn(seq, calls[12])
+        self.assertIn("scripts/template_memory_select.py|--memory-json|%s|--out|%s|" % (
+            os.path.join(self.out, "template_memory.json"), os.path.join(self.out, "selection.json")), calls[13])
+        rows = [ln.split("\t") for ln in _read(os.path.join(self.out, "status.tsv")).splitlines()]
+        self.assertEqual(rows[0], ["name", "level", "dtype", "widths", "n", "max_pairs", "rc", "elapsed_s", "log"])
+        self.assertEqual([x[0] for x in rows[1:]], self.ORDER)
+        for x in rows[1:]:
+            n = {"v3_n16_c4": "16", "v3_n12_c4": "12", "v3_n8": "8"}.get(x[0], "4")
+            self.assertEqual(x[1:7], ["1", self.HEADS.get(x[0], "fp32c16"), "d12hs", n, "64", "0"], x)
+
+    def test_time_budget_and_exit_codes(self):
+        r, calls = self.run_mem(TIME_BUDGET_S="100", CONFIG_TIMEOUT="200")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 2, calls)              # collector + selector only
+        rows = [ln.split("\t") for ln in _read(os.path.join(self.out, "status.tsv")).splitlines()[1:]]
+        self.assertEqual([x[6] for x in rows], ["-1"] * 12)
+        self.assertIn("=== v3_n16_c4 skipped: time budget", r.stdout)
+        stub = os.path.join(self.tmp, "bin", "singularity")
+        with open(stub) as f:
+            body = f.read()
+        for script, rc in (("template_memory_select", 4), ("collect_memory_runs", 3)):
+            with open(stub, "w") as f:
+                f.write(body.replace('res=""; run=""\n', 'res=""; run=""\ncase "$*" in *%s*) exit %d;; esac\n'
+                                     % (script, rc)))
+            r, calls = self.run_mem(ONLY="v0")
+            self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+            self.assertEqual(len(calls), 3, calls)
+
+
+@unittest.skipIf(BASH is None, "bash not available")
+class TestTemplateEvalScripts(unittest.TestCase):
+    """learned-template FEAT-005 (design 15.4): slurm/template_eval_arm.sh, template_ncurve_predict.sh,
+    template_ncurve_eval.sh (headers, dry runs, validation) and predict_mindboggle.sh EVAL_EXTRA."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="slurm_lteval_")
+        self.log = os.path.join(self.tmp, "calls.log")
+        bindir = _stub_bin(self.tmp, self.log)
+        env = {k: v for k, v in os.environ.items() if k not in RECIPE_ENV + ("PROCESSED", "EXTRA")}
+        env.update(PATH=bindir + os.pathsep + os.environ.get("PATH", ""), PROJ=self.tmp, REPO=REPO,
+                   SIF=os.path.join(self.tmp, "x.sif"), SCRATCH_ROOT=os.path.join(self.tmp, "scratch"))
+        self.env = env
+        self.R = os.path.join(self.tmp, "results")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_sh(self, path, **extra):
+        env = dict(self.env)
+        for k, v in extra.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        r = subprocess.run([BASH, path], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, stdin=subprocess.DEVNULL)
+        calls = _read(self.log).splitlines() if os.path.exists(self.log) else None
+        return r, calls
+
+    def check_header(self, path, part, cpus, mem, time, gpu):
+        text = _read(path)
+        self.assertNotIn("\r", text)
+        self.assertTrue(all(ord(c) < 128 for c in text))
+        self.assertNotIn("entre", text.lower())
+        want = ["#SBATCH -A qtim", "#SBATCH -p %s" % part, "#SBATCH -N 1", "#SBATCH --ntasks-per-node=1",
+                "#SBATCH --cpus-per-task=%d" % cpus, "#SBATCH --mem=%s" % mem, "#SBATCH --time=%s" % time,
+                "#SBATCH --output=%s/%%x-%%j.out" % LOGS, "#SBATCH --error=%s/%%x-%%j.err" % LOGS]
+        if gpu:
+            want.append("#SBATCH --gpus=1")
+        for line in want:
+            self.assertIn(line + "\n", text)
+        self.assertEqual(len(_sbatch_lines(text)), len(want) + 1)       # + --job-name
+        self.assertEqual("--gpus" in text, gpu)
+        for k in ("set -uo pipefail\n", "DO NOT submit without Jay's approval", "BGR_DRY_RUN", "</dev/null"):
+            self.assertIn(k, text, k)
+        return text
+
+    def test_headers(self):
+        self.check_header(LT_EVAL, "basic", 12, "96G", "08:00:00", False)
+        self.check_header(LT_NCP, "rtx6000", 4, "96G", "08:00:00", True)
+        self.check_header(LT_NCE, "basic", 8, "64G", "08:00:00", False)
+        for path in (LT_MEM, LT_EVAL, LT_NCP, LT_NCE, PREDICT, PREDICT_MULTI, R_LEVEL1):
+            r = subprocess.run([BASH, "-n", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True)
+            self.assertEqual(r.returncode, 0, (path, r.stderr))
+
+    def predict_dir(self, name, used):
+        f = os.path.join(self.R, "predict_mindboggle", name, "fields")
+        os.makedirs(f)
+        with open(os.path.join(f, "predict.json"), "w") as fh:
+            json.dump({"status": "ok", "args": {"template": "auto"}, "checkpoint": {"prefix": "/c", "step": 1},
+                       "template": {"requested": "auto", "used": used, "rule": "5",
+                                    "head_dtype": {"checkpoint": "float32", "used": "float32"}}}, fh, indent=1)
+        return f
+
+    def test_eval_arm_dry_run(self):
+        from evaluation.evaluate import build_parser
+        fa = self.predict_dir("armA", "learned")
+        fb = self.predict_dir("armB", "jacw")
+        r, calls = self.run_sh(LT_EVAL, BGR_DRY_RUN="1", NAMES="armA armB", BASELINES="base1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(calls)
+        runs = {}
+        for ln in r.stdout.splitlines():
+            if ln.startswith("RUN "):
+                label, cmd = ln[len("RUN "):].split(": python ", 1)
+                runs[label] = cmd.split()
+        self.assertEqual(list(runs), ["armA eval mean", "armA eval jacw", "armA template_detail", "armA decomposition",
+                                      "armA template_loo", "armB eval mean", "armB template_detail",
+                                      "armB decomposition", "armB template_loo", "base1 template_detail",
+                                      "decomposition report", "moved_detail"])
+        self.assertIn("armB eval jacw: skipped (the predict run's template is jacw", r.stdout)
+        for label, atlas, seg in (("armA eval mean", "atlas_mean", "atlas_seg_vote"),
+                                  ("armA eval jacw", "atlas_jacw", "atlas_seg"),
+                                  ("armB eval mean", "atlas_mean", "atlas_seg_vote")):
+            argv = runs[label]
+            self.assertEqual(argv[:2], ["-m", "evaluation"])
+            a = build_parser().parse_args(argv[2:])
+            n = label.split()[0]
+            f = fa if n == "armA" else fb
+            kind = label.split()[-1]
+            self.assertEqual((a.atlas, a.atlas_seg, a.pairs, a.forward_metrics, a.method),
+                             (os.path.join(f, atlas + ".nii.gz"), os.path.join(f, seg + ".nii.gz"), "none", True,
+                              "%s_%s" % (n, kind)))
+            self.assertEqual(a.out, os.path.join(self.R, "eval_mindboggle", "%s_%s" % (n, kind)))
+            self.assertEqual((a.components, a.signs, a.units), ("xyz", "+++", "mm"))
+        da = " ".join(runs["armA template_detail"])
+        self.assertIn("--atlas learned=%s" % os.path.join(fa, "atlas_learned.nii.gz"), da)
+        self.assertIn("--stats %s" % os.path.join(fa, "template_stats.npz"), da)
+        self.assertNotIn("learned=", " ".join(runs["armB template_detail"]))
+        self.assertIn("--checkpoint auto", " ".join(runs["armA template_loo"]))
+        self.assertIn("--out %s" % os.path.join(self.R, "template_loo", "armA"), " ".join(runs["armA template_loo"]))
+        self.assertIn("--eval-summary %s/predict_mindboggle/armA/eval_template/summary.json" % self.R,
+                      " ".join(runs["armA decomposition"]))
+        self.assertIn("--eval-summary base1=%s" % os.path.join(self.R, "eval_mindboggle", "base1", "summary.json"),
+                      " ".join(runs["base1 template_detail"]))
+        self.assertIn("--order armA,armB,base1", " ".join(runs["decomposition report"]))
+        md = " ".join(runs["moved_detail"])
+        self.assertEqual(md.count("--method "), 2)
+        self.assertIn("--method armA=%s/{subject_dir}_moved.nii.gz,%s/{subject_dir}_fwd.nii.gz" % (fa, fa), md)
+        self.assertFalse(os.path.exists(os.path.join(self.R, "template_detail")))
+        for extra in (dict(NAMES=""), dict(NAMES="a/b"), dict(NAMES="a", WORKERS="0")):
+            r, calls = self.run_sh(LT_EVAL, BGR_DRY_RUN="1", **extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout + r.stderr))
+            self.assertIsNone(calls)
+
+    def test_eval_arm_stub_run(self):
+        self.predict_dir("armA", "learned")
+        r, calls = self.run_sh(LT_EVAL, NAMES="armA missingArm", BASELINES="base1")
+        # missing predict.json of missingArm and the baseline summary -> 2 failed parts; armA's 5 parts,
+        # the report and moved_detail run in the container (stub: rc 0)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 7, calls)
+        self.assertIn("MISSING %s" % os.path.join(self.R, "predict_mindboggle", "missingArm", "fields", "predict.json"),
+                      r.stdout)
+        self.assertTrue(all(c.startswith("exec|-B|/autofs|") and "|--nv|" not in c for c in calls), calls)
+
+    def write_subsets(self, root):
+        sub = os.path.join(root, "subsets")
+        os.makedirs(sub)
+        for name in ("N4_r1", "N4_r2", "N10_r1"):
+            with open(os.path.join(sub, name + ".txt"), "w") as f:
+                f.write("s01_T1w\ns02_T1w\n")
+        return sub
+
+    def test_ncurve_predict(self):
+        from inference import cli as CLI
+        root = os.path.join(self.R, "template_ncurve")
+        sub = self.write_subsets(root)
+        r, calls = self.run_sh(LT_NCP, BGR_DRY_RUN="1", ARMS="a:/ck/a b:/ck/b:jacw")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(calls)
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("PREDICT ")]
+        heads = [ln.split(": python ")[0][len("PREDICT "):] for ln in lines]
+        self.assertEqual(heads, ["a N4_r1", "a N4_r2", "a N10_r1", "b N4_r1", "b N4_r2", "b N10_r1"])
+        for ln, head in zip(lines, heads):
+            name, s = head.split()
+            argv = ln.split(": python ")[1].split()
+            self.assertEqual(argv[:2], ["predict.py", "run"])
+            a = CLI.build_parser().parse_args(argv[1:])
+            self.assertEqual((a.checkpoint, a.branches, a.tta, a.recenter, a.template),
+                             ("/ck/%s" % name, "deform", "none", 2, "auto" if name == "a" else "jacw"))
+            self.assertEqual(a.subjects_file, os.path.join(sub, s + ".txt"))
+            self.assertEqual(a.out, os.path.join(root, name, s, "fields"))
+            self.assertFalse(a.overwrite)
+        for extra in (dict(ARMS=""), dict(ARMS="a"), dict(ARMS="a:/ck:bogus"), dict(ARMS="a/b:/ck"),
+                      dict(ARMS="a:/ck", SUBSETS=os.path.join(self.tmp, "none"))):
+            r, calls = self.run_sh(LT_NCP, BGR_DRY_RUN="1", **extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout + r.stderr))
+            self.assertIsNone(calls)
+        # stub run: a finished subset is skipped, an earlier failed one reruns with --overwrite
+        done = os.path.join(root, "a", "N4_r1", "fields")
+        os.makedirs(done)
+        with open(os.path.join(done, "predict.json"), "w") as f:
+            json.dump({"status": "ok"}, f, indent=1)
+        failed = os.path.join(root, "a", "N4_r2", "fields")
+        os.makedirs(failed)
+        with open(os.path.join(failed, "predict.json"), "w") as f:
+            json.dump({"status": "error"}, f, indent=1)
+        r, calls = self.run_sh(LT_NCP, ARMS="a:/ck/a")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("=== a N4_r1: done, skipped", r.stdout)
+        self.assertTrue(calls[0].startswith("exec|--nv|-B|/autofs|-B|/scratch|"), calls[0])
+        self.assertIn("|--out|%s|--overwrite|" % failed, calls[0])
+        self.assertNotIn("--overwrite", calls[1])
+
+    def test_ncurve_eval(self):
+        root = os.path.join(self.R, "template_ncurve")
+        sub = self.write_subsets(root)
+        f = os.path.join(root, "armA", "N4_r1", "fields")
+        os.makedirs(f)
+        with open(os.path.join(f, "predict.json"), "w") as fh:
+            json.dump({"status": "ok"}, fh, indent=1)
+        for name in ("atlas_mean.nii.gz", "atlas_jacw.nii.gz", "atlas_seg.nii.gz", "template_stats.npz"):
+            open(os.path.join(f, name), "w").close()
+        os.makedirs(os.path.join(root, "armA", "N4_r2", "fields"))          # no predict.json -> skipped
+        r, calls = self.run_sh(LT_NCE, BGR_DRY_RUN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(calls)
+        runs = [ln[len("RUN "):].split(": python ", 1) for ln in r.stdout.splitlines() if ln.startswith("RUN ")]
+        self.assertEqual([x[0] for x in runs], ["armA N4_r1 eval mean", "armA N4_r1 eval jacw", "armA N4_r1 loo",
+                                                "armA N4_r1 detail", "table"])
+        ev = runs[0][1]
+        for k in ("--subjects-file %s" % os.path.join(sub, "N4_r1.txt"), "--forward-metrics", "--pairs none",
+                  "--atlas %s" % os.path.join(f, "atlas_mean.nii.gz"),
+                  "--atlas-seg %s" % os.path.join(f, "atlas_seg_vote.nii.gz"),
+                  "--out %s" % os.path.join(root, "armA", "N4_r1", "eval_mean")):
+            self.assertIn(k, ev)
+        self.assertIn("--checkpoint auto", runs[2][1])
+        self.assertIn("--atlas mean=%s --atlas jacw=%s --stats" % (os.path.join(f, "atlas_mean.nii.gz"),
+                                                                   os.path.join(f, "atlas_jacw.nii.gz")), runs[3][1])
+        self.assertIn("scripts/template_ncurve_table.py --root %s --out %s" % (root, os.path.join(root, "_table")),
+                      runs[4][1])
+        self.assertIn("armA N4_r2: no successful prediction", r.stdout)
+        r, _ = self.run_sh(LT_NCE, BGR_DRY_RUN="1", ROOT=os.path.join(self.tmp, "none"))
+        self.assertEqual(r.returncode, 2)
+
+    def test_predict_eval_extra(self):
+        """predict_mindboggle.sh: EVAL_EXTRA (unset / empty = today's calls) is appended to the step-3
+        evaluation only."""
+        os.makedirs(os.path.join(self.tmp, "repo"))
+        base = dict(OUT=os.path.join(self.tmp, "out"), EXTRA=None, CHECK_CHUNKS=None, BRANCHES=None, LEVELS=None,
+                    ALLOW_UNTRAINED_SKIP=None, TTA=None, TTA_LEVELS=None, SKIP_CHECKS=None, RECENTER=None,
+                    REPO=os.path.join(self.tmp, "repo"))
+        stub = os.path.join(self.tmp, "bin", "singularity")
+        with open(stub, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexit 0\n' % self.log)
+        r, calls = self.run_sh(PREDICT, EVAL_EXTRA=None, **base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r0, calls0 = self.run_sh(PREDICT, EVAL_EXTRA="", **base)
+        self.assertEqual(calls0, calls)
+        r2, calls2 = self.run_sh(PREDICT, EVAL_EXTRA="--forward-metrics", **base)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        ev = [i for i, c in enumerate(calls) if " -m evaluation run " in c]
+        self.assertEqual(len(ev), 1, calls)
+        i = ev[0]
+        self.assertTrue(calls[i].endswith(" --out %s" % os.path.join(self.tmp, "out", "eval_template")), calls[i])
+        self.assertEqual(calls2[i], calls[i] + " --forward-metrics")
+        self.assertEqual(calls2[:i] + calls2[i + 1:], calls[:i] + calls[i + 1:])
+        self.assertIn("EVAL_EXTRA=${EVAL_EXTRA:-}\n", _read(PREDICT))
+        self.assertIn("#   EVAL_EXTRA ", _read(PREDICT))
+        self.assertIn("EVAL_EXTRA=--forward-metrics", _read(PREDICT_MULTI))
 
 
 if __name__ == "__main__":

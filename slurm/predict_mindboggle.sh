@@ -36,6 +36,8 @@
 #                 3 + 1 at every level, so every level streams a full chunk and a remainder)
 #   GRID_REF      training-grid reference (default $PROJ/data/target_grid/target_grid.json)
 #   EVAL_PAIRS    --pairs of the in-job evaluation (default none: template metrics only)
+#   EVAL_EXTRA    more flags for the step-3 `python -m evaluation run`, appended unquoted, e.g.
+#                 --forward-metrics (learned-template design 10; default empty: command unchanged)
 #   EXTRA         more flags for `predict.py run`, e.g. "--check-internal 4"
 #   LEVELS        cascade levels for steps 1a, 1b, 1c and 2 (predict-levels), e.g. 4 | 4,2 | 2,1 | 1
 #                 (default empty: all levels of the checkpoint, no flag). Use NAME without commas.
@@ -79,6 +81,7 @@ N_CHECK=${N_CHECK:-4}
 CHECK_CHUNKS=${CHECK_CHUNKS:-"--chunk-l4 3 --chunk-l2 3 --chunk-l1 3"}
 GRID_REF=${GRID_REF:-$PROJ/data/target_grid/target_grid.json}
 EVAL_PAIRS=${EVAL_PAIRS:-none}
+EVAL_EXTRA=${EVAL_EXTRA:-}
 EXTRA=${EXTRA:-}
 LEVELS=${LEVELS:-}
 ALLOW_UNTRAINED_SKIP=${ALLOW_UNTRAINED_SKIP:-}
@@ -126,7 +129,7 @@ echo "=== 3 evaluation check-convention + template metrics ==="
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation check-convention --processed-dir "$PROCESSED" --fwd "$FWD" --inv "$INV" --moved "$MOVED" --out "$OUT/convention.json" </dev/null || exit $?
 # shellcheck disable=SC2086
-singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation run --processed-dir "$PROCESSED" --method "$NAME" --fwd "$FWD" --inv "$INV" --atlas "$FIELDS/atlas.nii.gz" --atlas-seg "$FIELDS/atlas_seg.nii.gz" $CONV --pairs "$EVAL_PAIRS" --workers 3 --out "$OUT/eval_template" </dev/null || exit $?
+singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation run --processed-dir "$PROCESSED" --method "$NAME" --fwd "$FWD" --inv "$INV" --atlas "$FIELDS/atlas.nii.gz" --atlas-seg "$FIELDS/atlas_seg.nii.gz" $CONV --pairs "$EVAL_PAIRS" --workers 3 --out "$OUT/eval_template" $EVAL_EXTRA </dev/null || exit $?
 echo "Full pairwise evaluation (basic partition; ask Jay before submitting):"
 echo "  METHOD=$NAME FWD='$FWD' INV='$INV' ATLAS=$FIELDS/atlas.nii.gz ATLAS_SEG=$FIELDS/atlas_seg.nii.gz CONV=\"$CONV\" sbatch slurm/eval_mindboggle.sh"
 echo "finished predict_mindboggle exit code 0"
