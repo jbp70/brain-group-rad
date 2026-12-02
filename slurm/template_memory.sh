@@ -25,7 +25,9 @@
 # the known fragmentation trigger) CKPT_EVERY=0 PROJECT_STEPS=$STEPS; everything else = the
 # r_level1.sh defaults (d12hs, deform N 4, TF_MEM_LIMIT_MB 42500, float32_fine, pair recompute,
 # lean losses, stage skips 4:0.15,2:0.15). B = '--group-config B --lambda-smooth 15',
-# H = '--template-head h1 --lambda-fwd-ncc 1 --lambda-template-anchor 0.1'.
+# H = '--template-head h1 --lambda-fwd-ncc 1 --lambda-template-anchor 0.1'. Every EXTRA_ARGS
+# below also ends in '--log-every 2' (overrides r_level1.sh's 25, so the mean step time averages
+# the 7 records at steps 4-16 instead of one step).
 # Configs, in this order (the V3 configs decide Q5 and run first, so a late timeout cannot cut them):
 #   v3_n16_c4     TRAIN_PARTS=template_head DEFORM_N=16 SKIP_DEFORM=4:0,2:0 EXTRA_ARGS="B H --template-reg-chunk 4"
 #   v3_n12_c4     as v3_n16_c4 with DEFORM_N=12
@@ -125,6 +127,10 @@ fi
 
 B_ARGS="--group-config B --lambda-smooth 15"
 H_ARGS="--template-head h1 --lambda-fwd-ncc 1 --lambda-template-anchor 0.1"
+# Review N2: r_level1.sh logs every 25 steps, so a 16-step config would log one record and the
+# mean step time (Q5 rule for V3) would be one step's. EXTRA_ARGS comes last on the MAIN line and
+# argparse keeps the last --log-every: records at steps 2, 4, ..., 16 (7 samples after step 2).
+LOG_ARGS="--log-every 2"
 # config_env <config>: sets CN (deform N), HEAD (status.tsv head label) and CENV (the r_level1.sh
 # env assignments, one array element each).
 config_env() {
@@ -154,7 +160,7 @@ config_env() {
     # the MAIN line is re-split into words below, which would drop an empty argument.
     if [ "$parts" = template_head ]; then CENV+=("DEFORM_N=$CN" "SKIP_DEFORM=4:0,2:0"); fi
     if [ "${#more[@]}" -gt 0 ]; then CENV+=("${more[@]}"); fi
-    CENV+=("EXTRA_ARGS=$extra")
+    CENV+=("EXTRA_ARGS=$extra $LOG_ARGS")
 }
 
 SAFE_RE='^[A-Za-z0-9._/:,+=-]+$'

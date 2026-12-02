@@ -2820,7 +2820,7 @@ class TestTemplateMemory(unittest.TestCase):
                 words = shlex.split(cmd)
                 self.assertEqual(words[-2:], ["bash", "slurm/r_level1.sh"])
                 env = dict(w.split("=", 1) for w in words[:-2])
-                want = dict(common, RUN_NAME=name, EXTRA_ARGS=extra[name])
+                want = dict(common, RUN_NAME=name, EXTRA_ARGS=extra[name] + " --log-every 2")
                 if name.startswith("v3_"):
                     want.update(TRAIN_PARTS="template_head", DEFORM_N=name[3:].split("_")[0][1:],
                                 SKIP_DEFORM="4:0,2:0")
@@ -2853,6 +2853,7 @@ class TestTemplateMemory(unittest.TestCase):
                 self.assertEqual(a.template_head_dtype, "float16" if "fp16" in name else "float32")
                 self.assertEqual(a.template_head_channels, 8 if name.endswith("c8") else 16)
                 self.assertEqual(a.lambda_smooth, 15.0)
+                self.assertEqual(a.log_every, 2)              # review N2: EXTRA_ARGS overrides the 25
                 if name.startswith("v3_"):
                     self.assertTrue(all(float(p) == 0 for p in a.cascade_skip_stage_parsed["deform"].values()))
                 else:
@@ -3043,6 +3044,11 @@ class TestTemplateEvalScripts(unittest.TestCase):
         md = " ".join(runs["moved_detail"])
         self.assertEqual(md.count("--method "), 2)
         self.assertIn("--method armA=%s/{subject_dir}_moved.nii.gz,%s/{subject_dir}_fwd.nii.gz" % (fa, fa), md)
+        # review N3: a fixed DETAIL (not per job) and one moved_detail folder per NAMES set
+        detail = os.path.join(self.R, "template_detail", "lt")
+        self.assertIn("| detail %s |" % detail, r.stdout)
+        self.assertIn("--out %s" % os.path.join(detail, "moved_detail", "armA+armB"), md)
+        self.assertIn("--out %s" % os.path.join(detail, "armA"), " ".join(runs["armA template_detail"]))
         self.assertFalse(os.path.exists(os.path.join(self.R, "template_detail")))
         for extra in (dict(NAMES=""), dict(NAMES="a/b"), dict(NAMES="a", WORKERS="0")):
             r, calls = self.run_sh(LT_EVAL, BGR_DRY_RUN="1", **extra)
@@ -3102,13 +3108,23 @@ class TestTemplateEvalScripts(unittest.TestCase):
         os.makedirs(failed)
         with open(os.path.join(failed, "predict.json"), "w") as f:
             json.dump({"status": "error"}, f, indent=1)
-        r, calls = self.run_sh(LT_NCP, ARMS="a:/ck/a")
+        # review N3: killed by the time limit = outputs but no predict.json -> --overwrite too;
+        # an existing empty folder (mkdir before the run) is a fresh run
+        killed = os.path.join(root, "a", "N10_r1", "fields")
+        os.makedirs(killed)
+        with open(os.path.join(killed, "s01_T1w_fwd.nii.gz"), "w") as f:
+            f.write("x")
+        os.makedirs(os.path.join(root, "b", "N4_r1", "fields"))
+        r, calls = self.run_sh(LT_NCP, ARMS="a:/ck/a b:/ck/b")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(len(calls), 5, calls)
         self.assertIn("=== a N4_r1: done, skipped", r.stdout)
         self.assertTrue(calls[0].startswith("exec|--nv|-B|/autofs|-B|/scratch|"), calls[0])
         self.assertIn("|--out|%s|--overwrite|" % failed, calls[0])
-        self.assertNotIn("--overwrite", calls[1])
+        self.assertIn("|--out|%s|--overwrite|" % killed, calls[1])
+        for c in calls[2:]:
+            self.assertIn("|--checkpoint|/ck/b|", c)
+            self.assertNotIn("--overwrite", c)
 
     def test_ncurve_eval(self):
         root = os.path.join(self.R, "template_ncurve")

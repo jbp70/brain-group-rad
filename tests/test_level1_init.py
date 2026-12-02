@@ -319,6 +319,16 @@ class TestLevel1InitMain(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(self.res, name)))
                 tf.keras.mixed_precision.set_global_policy("float32")
                 free_memory()
+        # Review N1: --train-parts deform on a source with trainable BN is refused at startup.
+        unfrozen = self.copy_source("bn_unfrozen", lambda c: c["bn_recalibration"].update(freeze=False))
+        with self.assertRaises(SystemExit) as cm:
+            self.fine_tune("x_bnfree", extra=["--task-ratio", "deform:1", "--train-parts", "deform"], init=unfrozen)
+        text = str(cm.exception.code)
+        self.assertTrue(text.startswith("main.py: --level1-init"), text)
+        self.assertIn("--train-parts deform needs a level-1 source with frozen BN statistics", text)
+        self.assertFalse(os.path.exists(os.path.join(self.res, "x_bnfree")))
+        tf.keras.mixed_precision.set_global_policy("float32")
+        free_memory()
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
             M.main(self.common + self.l1 + ["--run-name", "x_recal", "--cascade-from", self.last("a2"),

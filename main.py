@@ -365,7 +365,7 @@ def main(argv=None):
             if args.level1_init is not None:
                 # learned-template design 6.1: restore the finished level-1 run on top (fresh run only).
                 l1_bn = _apply_level1_init(C, args.level1_init, model, model_cfg, frozen, frozen_grid,
-                                           init_info, quiet=args.quiet)
+                                           init_info, quiet=args.quiet, train_parts=args.train_parts)
             s_rel4 = s_rel2 = None
             if not args.overfit_one_group:
                 # Real data: level-4 / level-2 S (template_mask_{4,2}.npy) vs this run's level-1 S.
@@ -697,18 +697,24 @@ def _load_cascade_source(C, path, model_cfg, level=2):
     return prefix, src_cfg, info
 
 
-def _apply_level1_init(C, path, model, model_cfg, frozen, frozen_grid, init_info, quiet=True):
+def _apply_level1_init(C, path, model, model_cfg, frozen, frozen_grid, init_info, quiet=True, train_parts="all"):
     """--level1-init on a fresh level-1 cascade run (learned-template design 6.1), after the
     level-2 weights were copied: check the level-1 source (`C.load_level1_init`) and its recorded
     frozen-stage fingerprints against `frozen` (the --cascade-from chain), restore the model
     strictly, add the ``level1_init`` sub-record to `init_info` (in place). Returns the run's
     ``bn_recalibration`` record {'inherited_from', 'freeze', 'batches': 0}. Problems ->
-    SystemExit 'main.py: --level1-init <path>: <reason>'."""
+    SystemExit 'main.py: --level1-init <path>: <reason>'. With `train_parts` deform /
+    template_head the source must have frozen BN statistics (review N1: otherwise the encoder BN
+    would run in training mode and move the linear outputs, Q2)."""
     import tensorflow as tf
     try:
         prefix, _, info = C.load_level1_init(path, model_cfg, frozen_grid)
     except ValueError as e:
         raise SystemExit("main.py: --level1-init %s: %s" % (path, e))
+    if train_parts != "all" and not info["bn_freeze"]:
+        raise SystemExit("main.py: --level1-init %s: --train-parts %s needs a level-1 source with frozen BN "
+                         "statistics, but %s has bn_recalibration.freeze false (the encoder BN would train and "
+                         "change the rigid / affine outputs)" % (path, train_parts, info["source_config"]))
     for lv in (4, 2):
         if not C.fingerprints_match(info["stage_fingerprints"][lv], frozen.fingerprints[lv]):
             raise SystemExit("main.py: --level1-init %s: the --cascade-from chain is not the chain the "

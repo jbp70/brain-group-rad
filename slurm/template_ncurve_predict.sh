@@ -20,8 +20,11 @@
 #     --branches deform --tta none --recenter 2 --template TEMPLATE --subjects-file <list>
 #     --out $PROJ/results/template_ncurve/<NAME>/N<n>_r<r>/fields
 # A subset whose fields/predict.json has status ok is skipped (resumable); an earlier failed
-# attempt is rerun with --overwrite. A failing run is reported and the loop continues;
-# exit = number of failed runs. Evaluate afterwards with slurm/template_ncurve_eval.sh (afterok).
+# attempt (predict.json without status ok, or a non-empty fields folder without predict.json,
+# e.g. killed by the time limit) is rerun with --overwrite, so resubmitting the same line resumes.
+# A failing run is reported and the loop continues; exit = number of failed runs. Evaluate
+# afterwards with slurm/template_ncurve_eval.sh (afterok on the last predict job; a timed-out
+# predict job never satisfies afterok, so resubmit it first and cancel / resubmit the eval).
 # DO NOT submit without Jay's approval (cluster-access rules); account qtim only; at most two
 # active jobs.
 #
@@ -31,7 +34,8 @@
 # (/scratch), BGR_DRY_RUN (1 = validate, print one 'PREDICT <name> <subset>: python predict.py ...'
 # line per run and exit 0; nothing is run or written).
 # Cost (estimate, RTX 6000 24 GB, level-1 GPU peak ~11 GB at N 101): 16 subsets per arm, 346
-# subject predictions + 16 model loads -> ~1 h per arm (re-centering included).
+# subject predictions + 16 model loads + 2 re-centering rounds per run + the Jacobian-weighted
+# vote -> ~2 h per arm (the N 101 subset alone ~40 min); at most 3 arms per 8 h job.
 #   ARMS="r1_v3_gB_lt_v2:$R/r1_v3_gB_lt_v2/ckpt/last r1_v3_gB:$R/r1_v3_gB/ckpt/last:jacw" sbatch slurm/template_ncurve_predict.sh
 set -uo pipefail
 PROJ=${PROJ:-/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg}
@@ -78,12 +82,14 @@ for e in $ARMS; do
         sub=${lst%.txt}
         out=$ROOT/$name/$sub/fields
         ow=""
-        if [ "$BGR_DRY_RUN" != "1" ] && [ -f "$out/predict.json" ]; then
-            if grep -q '"status": "ok"' "$out/predict.json"; then
+        if [ "$BGR_DRY_RUN" != "1" ]; then
+            if [ -f "$out/predict.json" ] && grep -q '"status": "ok"' "$out/predict.json"; then
                 echo "=== $name $sub: done, skipped"
                 continue
             fi
-            ow="--overwrite"
+            # A failed run (predict.json without status ok) or one killed before predict.json was
+            # written (time limit: files but no predict.json) reruns with --overwrite (review N3).
+            if [ -n "$(ls -A "$out" 2>/dev/null)" ]; then ow="--overwrite"; fi
         fi
         ARGV=(predict.py run --checkpoint "$ckpt" --processed-dir "$PROCESSED" --grid-reference "$GRID_REF"
               --branches deform --tta none --recenter 2 --template "$tpl" --subjects-file "$SUBSETS/$lst"

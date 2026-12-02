@@ -242,6 +242,35 @@ class TestHead(_Group):
         self.assertEqual(h16.out_conv.compute_dtype, "float32")
         self.assertEqual(h16(x).dtype, tf.float32)
 
+    def test_float32_under_global_mixed_policy(self):
+        """Review M1: built under the global mixed_float16 policy (main.py with --amp true), the
+        float32 head must not autocast its input to float16; it equals a float32-policy head."""
+        rng = np.random.default_rng(4)
+        # values that float16 cannot represent (step ~1e-3 at 1-4): an fp16 cast would show
+        x = tf.constant((rng.uniform(1.0, 4.0, size=(1, 10, 12, 9, 4)) + 1.234567e-4).astype(np.float32))
+        ref = rand_head(3)
+        try:
+            tf.keras.mixed_precision.set_global_policy("mixed_float16")
+            head = TemplateHead(TemplateHeadConfig(seed=3))
+            h16 = TemplateHead(TemplateHeadConfig(dtype="float16", seed=3))
+        finally:
+            tf.keras.mixed_precision.set_global_policy("float32")
+        self.assertEqual((head.dtype_policy.name, head.compute_dtype), ("float32", "float32"))
+        self.assertTrue(all(c.compute_dtype == "float32" for c in head.hidden + [head.out_conv]))
+        head.set_weights(ref.get_weights())
+        seen = []
+        orig = head.hidden[0].call
+        head.hidden[0].call = lambda inp, *a, **k: (seen.append(inp), orig(inp, *a, **k))[1]
+        out = head(x).numpy()
+        self.assertEqual(seen[0].dtype, tf.float32)
+        np.testing.assert_array_equal(seen[0].numpy(), x.numpy())            # conv0 got the input as is
+        np.testing.assert_allclose(out, ref(x).numpy(), rtol=1e-6, atol=1e-7)
+        quant = ref(tf.cast(tf.cast(x, tf.float16), tf.float32)).numpy()     # what the autocast gave
+        self.assertGreater(float(np.max(np.abs(quant - out))), 1e-6)
+        # the float16 fallback still runs its hidden layers in float16 and returns float32
+        self.assertEqual((h16.hidden[0].compute_dtype, h16.out_conv.compute_dtype), ("float16", "float32"))
+        self.assertEqual(h16(x).dtype, tf.float32)
+
     def test_v1_v2_equal_at_step0(self):
         imgs, labs = tf.constant(self.images), tf.constant(self.labels)
         u, ui = tf.constant(self.u), tf.constant(self.ui)

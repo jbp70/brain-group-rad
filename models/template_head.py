@@ -11,7 +11,9 @@ output [1, X, Y, Z, 1] float32 (multiplied by the scale s and the support by the
 `runtime.template.apply_head`). dtype 'float32': every layer float32; 'float16' (memory
 fallback): the hidden layers run under the 'mixed_float16' policy (input cast to float16 by
 Keras), the last hidden output is cast to float32 and the output conv is float32. Independent
-of the global Keras policy.
+of the global Keras policy: the model itself carries the 'float32' policy, so under a global
+'mixed_float16' (AMP training) Keras does not autocast the head input to float16 at the model
+boundary (implementation review M1; the predict loader builds the head under a float32 policy).
 
 The constructor ends with one call on ``tf.zeros([1, 8, 8, 8, 4])`` so every variable exists
 before a `tf.recompute_grad` block traces it and before a checkpoint restore.
@@ -27,7 +29,7 @@ class TemplateHead(tf.keras.Model):
     """H1: n_hidden x (Conv3D(C, 3) + LeakyReLU) + Conv3D(1, 3) with a zero kernel and bias."""
 
     def __init__(self, config=None, name="template_head"):
-        super().__init__(name=name)
+        super().__init__(name=name, dtype="float32")
         self.config = TemplateHeadConfig() if config is None else config
         cfg = self.config
         hidden_dtype = "mixed_float16" if cfg.dtype == "float16" else "float32"

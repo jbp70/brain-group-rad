@@ -29,13 +29,16 @@
 # (--eval-summary) -> $DETAIL/<B>, and a symlink of its existing decomposition
 # results/atlas_sharpness/decomp_mindboggle/<B> into $DECOMP (when present); finally
 # atlas_sharpness_decomp.py report over $DECOMP and scripts/moved_detail.py for the arms ->
-# $DETAIL/moved_detail. Finished parts are skipped (summary.json exists), so a resubmission
-# resumes. A failing part is reported and the job continues; exit = number of failed parts.
+# $DETAIL/moved_detail/<NAMES joined by +>. Finished parts are skipped (summary.json exists; DETAIL
+# is a fixed folder, not per job), so a resubmission, or a later job that lists the same arms or
+# baselines, resumes instead of recomputing. Do not run two jobs on the same parts at the same
+# time (chain them with --dependency=afterany). A failing part is reported and the job
+# continues; exit = number of failed parts.
 # DO NOT submit without Jay's approval (cluster-access rules); account qtim only.
 #
 # Env: NAMES (required, space list), BASELINES (default 'r1_v3_gB_tta_flip8_rc2
 # r1_v3_gB_tta_flip8_rc2_jacw multimorph_baseline ants_syn'; empty = none), PROCESSED
-# ($PROJ/data/processed/mindboggle), DETAIL ($PROJ/results/template_detail/<job>), DECOMP
+# ($PROJ/data/processed/mindboggle), DETAIL ($PROJ/results/template_detail/lt), DECOMP
 # ($PROJ/results/atlas_sharpness/decomp_lt), WORKERS (SLURM_CPUS_PER_TASK, 12), REPO, SIF,
 # BGR_DRY_RUN (1 = print every 'RUN <part>: python ...' line and exit 0; nothing is run or written).
 # Cost (estimates): template-only eval ~5-10 min per atlas on 12 workers; template_detail ~2-4 min
@@ -50,7 +53,7 @@ PROCESSED=${PROCESSED:-$PROJ/data/processed/mindboggle}
 JOB_ID=${SLURM_JOB_ID:-manual}
 NAMES=${NAMES:-}
 BASELINES=${BASELINES-r1_v3_gB_tta_flip8_rc2 r1_v3_gB_tta_flip8_rc2_jacw multimorph_baseline ants_syn}
-DETAIL=${DETAIL:-$PROJ/results/template_detail/$JOB_ID}
+DETAIL=${DETAIL:-$PROJ/results/template_detail/lt}
 DECOMP=${DECOMP:-$PROJ/results/atlas_sharpness/decomp_lt}
 WORKERS=${WORKERS:-${SLURM_CPUS_PER_TASK:-12}}
 BGR_DRY_RUN=${BGR_DRY_RUN:-}
@@ -148,7 +151,10 @@ for b in $BASELINES; do
     fi
 done
 part "decomposition report" "" scripts/atlas_sharpness_decomp.py report --out "$DECOMP" --order "${ORDER#,}"
-part "moved_detail" "$DETAIL/moved_detail/summary.json" scripts/moved_detail.py --processed-dir "$PROCESSED" \
-    --out "$DETAIL/moved_detail" --workers "$WORKERS" "${MD[@]}"
+# One moved_detail folder per NAMES set (DETAIL is fixed, so a job with other arms must not skip it).
+# shellcheck disable=SC2086
+MD_KEY=$(echo $NAMES | tr ' ' '+')
+part "moved_detail" "$DETAIL/moved_detail/$MD_KEY/summary.json" scripts/moved_detail.py --processed-dir "$PROCESSED" \
+    --out "$DETAIL/moved_detail/$MD_KEY" --workers "$WORKERS" "${MD[@]}"
 echo "finished template_eval_arm: $fails failed part(s)"
 exit "$fails"
