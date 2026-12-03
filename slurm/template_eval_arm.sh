@@ -34,6 +34,9 @@
 # baselines, resumes instead of recomputing. Do not run two jobs on the same parts at the same
 # time (chain them with --dependency=afterany). A failing part is reported and the job
 # continues; exit = number of failed parts.
+# Nothing compares a done marker with the arm's current predictions: after re-predicting an arm
+# under the same NAME, delete results/eval_mindboggle/<NAME>_{mean,jacw}, $DETAIL/<NAME>,
+# $DECOMP/<NAME>, results/template_loo/<NAME> and $DETAIL/moved_detail/<sets with NAME> first.
 # DO NOT submit without Jay's approval (cluster-access rules); account qtim only.
 #
 # Env: NAMES (required, space list), BASELINES (default 'r1_v3_gB_tta_flip8_rc2
