@@ -352,6 +352,46 @@ class TestMemorySelect(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_reference_json_and_train_hours(self):
+        """lt-memfix rerun: v0 / V3 from the reference job only; v1 / v2 and the fallbacks never."""
+        new = [r for r in records() if r["name"] in ("v1", "v2", "v2_lim43500", "v2_fp16", "v2_c8", "v2_fdice")]
+        old = records(v2={"status": "oom"}, v1={"status": "oom"}, v0={"peak": 36708.0})
+        merged = SEL.merge_reference(new, old)
+        by = {r["name"]: r for r in merged}
+        self.assertEqual(sorted(by), sorted(["v1", "v2", "v2_lim43500", "v2_fp16", "v2_c8", "v2_fdice", "v0",
+                                             "v3_n16_c4", "v3_n12_c4", "v3_n8"]))     # no v2_fp16_c8 / nojacgrad
+        self.assertEqual((by["v2"]["status"], by["v1"]["status"]), ("ok", "ok"))     # the new job wins
+        self.assertEqual((by["v0"]["source"], by["v0"]["gpu_peak_mb"]), ("reference", 36708.0))
+        self.assertNotIn("source", by["v2"])
+        sel = SEL.select(merged)
+        self.assertEqual((sel["v2"]["choice"], sel["v0"]["flagged"], sel["v3"]["deform_n"]), ("v2", False, 16))
+        self.assertEqual(sel["configs"]["v0"]["source"], "reference")
+        self.assertEqual((sel["v2"]["t_step_s"], sel["v2"]["train_hours"]), (23.0, 19.17))   # 3000 x 23 s
+        self.assertEqual((sel["v1"]["t_step_s"], sel["v1"]["train_hours"]), (20.0, 16.67))
+        self.assertIsNone(SEL.select(records(v2=FAIL, v2_lim43500={"status": "oom"}, v2_fp16=FAIL, v2_c8=FAIL,
+                                             v2_fp16_c8=FAIL, v2_nojacgrad=FAIL))["v2"]["train_hours"])
+        tmp = tempfile.mkdtemp(prefix="lt_sel_ref_")
+        try:
+            mj, rj = os.path.join(tmp, "new.json"), os.path.join(tmp, "old.json")
+            for path, recs, job in ((mj, new, "88"), (rj, old, "10702477")):
+                with open(path, "w") as f:
+                    json.dump({"job": job, "records": recs}, f)
+            out = os.path.join(tmp, "selection.json")
+            rc, stdout, _ = quiet(SEL.main, ["--memory-json", mj, "--out", out, "--reference-json", rj])
+            self.assertEqual(rc, 0)
+            with open(out) as f:
+                sel = json.load(f)
+            self.assertEqual((sel["job"], sel["reference_job"]), ("88", "10702477"))
+            self.assertEqual(sel["reference_json"], os.path.abspath(rj))
+            self.assertIn("[reference job]", stdout)
+            self.assertIn("3000 steps ~ 19.17 h", stdout)
+            rc, _, err = quiet(SEL.main, ["--memory-json", mj, "--out", out, "--reference-json",
+                                          os.path.join(tmp, "missing.json")])
+            self.assertEqual(rc, 2)
+            self.assertIn("cannot read", err)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 # ============================================================================ template_detail
 class TestTemplateDetail(unittest.TestCase):

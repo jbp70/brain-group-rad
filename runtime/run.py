@@ -297,6 +297,9 @@ CASCADE_SKIP_KEY = "train/cascade_skip_frac"
 CHAIN_DEFORM_FROZEN_KEYS = ("U", "U_inv", "V", "U4", "U4_inv", "V4")
 VAL_WALL_KEY = "val/wall_s"
 BN_GAP_METRICS = {"linear": ("center_rms_mm", "pair_rms_mm"), DEFORM: ("template_dice", "pair_dice")}
+# TrainConfig.template_backward values (lt-memfix): 'split' = field-level two-pass backward of the
+# deform step with forward-template terms (default), 'single' = the single tape of 311bc8c.
+TEMPLATE_BACKWARDS = ("split", "single")
 
 
 def cascade_skip_draw(seed, step, p):
@@ -617,6 +620,14 @@ class TrainConfig:
     # (forward template loss in the deform step, validation metrics, template PNG) or None
     # (default: no op, no key; `runtime.args.template_config_from_args`).
     template: Optional[object] = None
+    # Backward of the deform step with forward-template terms (train_parts 'deform', V1 / V2;
+    # lt-memfix, memfix-report.md): 'split' (default) = one model forward, the existing deform
+    # losses' backward to the composed fields (u, u_inv), then (control dependency) the forward
+    # template + anchor backward to the fields and the head, then ONE decoder backward with the
+    # summed field gradients (same total gradient; the template terms no longer run concurrently
+    # with the existing loss peak). 'single' = the single-tape step of 311bc8c (reference for
+    # the gradient-equality test). Ignored (no op) when the template is off and in V3.
+    template_backward: str = "split"
 
 
 def synth_recal_slot(b, p):
@@ -701,6 +712,9 @@ class Trainer:
                 raise ValueError("template: needs train_parts 'deform' or 'template_head', got 'all'")
         elif template_head is not None:
             raise ValueError("template_head given but the template is off (TrainConfig.template None)")
+        if cfg.template_backward not in TEMPLATE_BACKWARDS:
+            raise ValueError("template_backward must be one of %s, got %r"
+                             % (TEMPLATE_BACKWARDS, cfg.template_backward))
         self.optimizer = optimizer
         self.sources = dict(sources)
         self.cfg = cfg
@@ -1043,10 +1057,76 @@ class Trainer:
         tpl_on = self._template_on
         tcfg, head = self.template_cfg, self.template_head
         tpl_fdice = tpl_on and tcfg.lambda_fwd_dice > 0
-        if tpl_on:
+        # trace-time switch (lt-memfix): split backward of the template terms (TrainConfig docs)
+        tpl_split = tpl_on and cfg.template_backward == "split"
+        if tpl_on and not tpl_split:
             ncc_kw = dict(ncc_kw, return_warped=True)
             if tpl_fdice:
                 ncc_kw["return_warped_onehot"] = True
+
+        def tpl_extra(t):
+            """Weighted forward-template terms of `TPL.forward_terms` result `t` (list, maybe empty)."""
+            extra = []
+            if tcfg.lambda_fwd_ncc > 0:
+                extra.append(tf.constant(tcfg.lambda_fwd_ncc, tf.float32) * t["fwd_ncc_loss"])
+            if tpl_fdice:
+                extra.append(tf.constant(tcfg.lambda_fwd_dice, tf.float32) * t["fwd_dice_loss"])
+            if head is not None and tcfg.lambda_anchor > 0:
+                extra.append(tf.constant(tcfg.lambda_anchor, tf.float32) * t["anchor"])
+            return extra
+
+        def scaled_objective(loss):
+            """Task weight (without task_grad_norm) and the AMP loss scale, as the single tape."""
+            objective = loss
+            if w != 1.0 and not norm_on:
+                objective = objective * tf.constant(w, objective.dtype)
+            return opt.get_scaled_loss(objective) if amp else objective
+
+        def split_grads(tape, out, batch, tvars):
+            """(grads of `tvars`, terms) of the split backward (lt-memfix; TrainConfig.template_backward).
+
+            `tape` recorded only the model forward (+ cascade composition) -> out['u'], out['u_inv'].
+            Pass 1: the existing deform losses (`losses.deform_loss`, today's call) and their
+            gradient g1 w.r.t. the composed fields. Pass 2, after g1 by control dependency (also
+            the template's batch-only inputs, so none of its ops can run during pass 1): the warp
+            of the images (and one-hot with forward Dice) as `deform_loss(return_warped=True)`,
+            `TPL.forward_terms` and the anchor, gradient g2 w.r.t. the fields and the head. Then
+            ONE decoder backward with output gradients g1 + g2. deform_loss and forward_terms
+            depend on the trained decoder only through (u, u_inv) and the head is not in the model
+            forward, so by the chain rule the result equals the single tape's gradient of the
+            summed loss (AMP: get_scaled_loss is linear in the loss, one loss-scale value)."""
+            u, u_inv = out["u"], out["u_inv"]
+            fields = [u, u_inv]
+            zero = tf.UnconnectedGradients.ZERO
+            with tf.GradientTape(watch_accessed_variables=False) as t1:
+                t1.watch(fields)
+                terms = losses.deform_loss(out, batch, lam_p, lam_s, order, **ncc_kw)
+                scaled1 = scaled_objective(terms["loss"])
+            g1 = t1.gradient(scaled1, fields, unconnected_gradients=zero)
+            with tf.control_dependencies(g1):
+                u2, ui2 = tf.identity(u), tf.identity(u_inv)
+                img2, lab2 = tf.identity(batch["images"]), tf.identity(batch["labels"])
+                oh2 = tf.identity(batch["onehot"]) if tpl_fdice else None
+            hvars = [] if head is None else list(head.trainable_variables)
+            with tf.GradientTape(watch_accessed_variables=False) as t2:
+                t2.watch([u2, ui2] + hvars)
+                with tf.name_scope(TPL.NAME_SCOPE):
+                    W, woh = TPL.warped_inputs(u2, img2, oh2, lean)
+                    t = TPL.forward_terms(u2, ui2, W, img2, lab2, head, tcfg, self.ncc_window,
+                                          warped_onehot=woh, onehot=oh2, grad_fields=True)
+                    extra = tpl_extra(t)
+                scaled2 = scaled_objective(tf.add_n(extra)) if extra else None
+            if scaled2 is None:
+                gf, hg = g1, {}
+            else:
+                g2 = t2.gradient(scaled2, [u2, ui2] + hvars, unconnected_gradients=zero)
+                gf = [a + tf.cast(b, a.dtype) for a, b in zip(g1, g2[:2])]
+                hg = {v.ref(): g for v, g in zip(hvars, g2[2:])}
+                terms["loss"] = terms["loss"] + tf.add_n(extra)
+            grads = tape.gradient(fields, tvars, output_gradients=gf)
+            grads = [hg.get(v.ref(), g) for v, g in zip(tvars, grads)]
+            terms.update(t["logs"])
+            return grads, terms
 
         def body(images, labels, t_dali=None, skip=None):
             self.trace_counts[task] += 1          # Python side effect: runs only while tracing
@@ -1095,29 +1175,24 @@ class Trainer:
                 if cascade is not None:           # composed field; losses on the ORIGINAL batch
                     u, u_inv = diffeo.compose_cascade(U, U_inv, out["u"], out["u_inv"], **cascade_kw)
                     out = dict(out, u=u, u_inv=u_inv, u_res=out["u"])
-                terms = losses.deform_loss(out, batch, lam_p, lam_s, order, **ncc_kw)
-                if tpl_on:                        # forward template terms (design 4.1 / 4.2)
-                    with tf.name_scope(TPL.NAME_SCOPE):
-                        t = TPL.forward_terms(
-                            out["u"], out["u_inv"], terms.pop("_warped_img"), batch["images"],
-                            batch["labels"], head, tcfg, self.ncc_window,
-                            warped_onehot=terms.pop("_warped_onehot", None),
-                            onehot=batch["onehot"] if tpl_fdice else None, grad_fields=True)
-                        extra = []
-                        if tcfg.lambda_fwd_ncc > 0:
-                            extra.append(tf.constant(tcfg.lambda_fwd_ncc, tf.float32) * t["fwd_ncc_loss"])
-                        if tpl_fdice:
-                            extra.append(tf.constant(tcfg.lambda_fwd_dice, tf.float32) * t["fwd_dice_loss"])
-                        if head is not None and tcfg.lambda_anchor > 0:
-                            extra.append(tf.constant(tcfg.lambda_anchor, tf.float32) * t["anchor"])
-                        if extra:
-                            terms["loss"] = terms["loss"] + tf.add_n(extra)
-                        terms.update(t["logs"])
-                objective = terms["loss"]
-                if w != 1.0 and not norm_on:
-                    objective = objective * tf.constant(w, objective.dtype)
-                scaled = opt.get_scaled_loss(objective) if amp else objective
-            grads = tape.gradient(scaled, tvars)
+                if not tpl_split:                 # the single tape (today's ops)
+                    terms = losses.deform_loss(out, batch, lam_p, lam_s, order, **ncc_kw)
+                    if tpl_on:                    # forward template terms (design 4.1 / 4.2)
+                        with tf.name_scope(TPL.NAME_SCOPE):
+                            t = TPL.forward_terms(
+                                out["u"], out["u_inv"], terms.pop("_warped_img"), batch["images"],
+                                batch["labels"], head, tcfg, self.ncc_window,
+                                warped_onehot=terms.pop("_warped_onehot", None),
+                                onehot=batch["onehot"] if tpl_fdice else None, grad_fields=True)
+                            extra = tpl_extra(t)
+                            if extra:
+                                terms["loss"] = terms["loss"] + tf.add_n(extra)
+                            terms.update(t["logs"])
+                    scaled = scaled_objective(terms["loss"])
+            if tpl_split:                         # losses outside `tape` (split_grads)
+                grads, terms = split_grads(tape, out, batch, tvars)
+            else:
+                grads = tape.gradient(scaled, tvars)
             diag = deform_diagnostics(out)
             if cascade is not None:
                 diag["diag_u_res_max_vox"] = tf.reduce_max(tf.norm(tf.cast(out["u_res"], tf.float32), axis=-1))

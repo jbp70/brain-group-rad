@@ -109,11 +109,11 @@ run_one() {   # run_one <unittest name> <defer 0|1>
 for f in tests/test_*.py; do
     m="${f%.py}"; run_one "${m//\//.}" 1
 done
-for t in tests.test_pair_recompute.TestPairRecomputeMemory tests.test_val_chunk.TestValidationMemory; do
+for t in tests.test_pair_recompute.TestPairRecomputeMemory tests.test_val_chunk.TestValidationMemory tests.test_template_split.TestSplitMemory; do
     run_one "$t" 0
 done
 rm -rf "$outdir"
-echo "unittest summary: $((n_run - 2)) tests ($((n_skip - 2)) skipped; the 2 deferred memory tests are counted once, as run in their own process), $n_bad failing invocation(s):${bad_mods:- none}"
+echo "unittest summary: $((n_run - 3)) tests ($((n_skip - 3)) skipped; the 3 deferred memory tests are counted once, as run in their own process), $n_bad failing invocation(s):${bad_mods:- none}"
 echo "suite status: $status, unittest wall time: $(( $(date +%s) - start )) s"
 find "$REPO/models" "$REPO/data_loading" "$REPO/runtime" "$REPO/tests" -name "__pycache__" -type d -prune -exec rm -rf {} +
 exit $status

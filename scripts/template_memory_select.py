@@ -28,9 +28,17 @@ gpu_memory_limit_mb). Rules (learned-template design 7 and 8.3, v1.3; Jay's Q4, 
   Forward Dice (Q4): fwd_dice_headroom_ok = v2_fdice PASS at 42500 AND 42500 - gpu_peak_mb >= 1536
       MiB; reported only (forward Dice stays off until Jay decides).
 
+  V1 / V2 also report t_step_s (the chosen config's mean deform step) and train_hours = 3000 x
+      t_step_s / 3600 (validation excluded; the arm lines use --time=30:00:00).
+
+--reference-json <earlier template_memory.json> (lt-memfix rerun, memfix-report.md): the records
+of v0 and the V3 configs (`REFERENCE_NAMES`) the new job did not measure are taken from that job
+(marked source 'reference'); every other name, in particular v1 / v2 and the fallbacks, comes
+from --memory-json only.
+
 Writes selection.json (schema in `select`'s docstring) and prints one env line per arm (the
 variables / EXTRA_ARGS additions of design 15.3). Exit 0 when a selection was written, 2 when the
-memory JSON is missing or unreadable.
+memory JSON (or the reference JSON) is missing or unreadable.
 """
 import argparse
 import json
@@ -51,6 +59,9 @@ V3_MAX_STEPS = 6000
 V3_STEP_ROUND = 500
 V3_CHUNK = 4
 V3_CONFIGS = ((16, "v3_n16_c4"), (12, "v3_n12_c4"), (8, "v3_n8"))
+ARM_STEPS = 3000               # V1 / V2 arm length (train_hours, report only)
+# --reference-json (lt-memfix): only these names are taken from the reference job
+REFERENCE_NAMES = ("v0",) + tuple(name for _, name in V3_CONFIGS)
 HEAD_FLAGS = {"v2": "", "v2_lim43500": "", "v2_fp16": "--template-head-dtype float16",
               "v2_c8": "--template-head-channels 8",
               "v2_fp16_c8": "--template-head-dtype float16 --template-head-channels 8",
@@ -115,6 +126,24 @@ def v3_steps(t_step):
     return min(V3_MAX_STEPS, n)
 
 
+def arm_hours(t_step):
+    """Training hours of a V1 / V2 arm (ARM_STEPS steps, validation excluded) at mean deform step
+    t_step (s); None without a step time (report only: the arm lines use --time=30:00:00)."""
+    return None if t_step is None else round(ARM_STEPS * float(t_step) / 3600.0, 2)
+
+
+def merge_reference(records, reference):
+    """Records + the reference-job records of the arms a memfix job does not re-measure (v0 and the
+    V3 configs, `REFERENCE_NAMES`), each marked source 'reference'; a name present in `records`
+    always wins (lt-memfix: V1 / V2 come from the new job only)."""
+    have = {r.get("name") for r in records if isinstance(r, dict)}
+    out = list(records)
+    for r in reference or []:
+        if isinstance(r, dict) and r.get("name") in REFERENCE_NAMES and r.get("name") not in have:
+            out.append(dict(r, source="reference"))
+    return out
+
+
 def _join(*parts):
     return " ".join(p for p in parts if p)
 
@@ -124,8 +153,9 @@ def select(records):
     {'rule': constants, 'configs': {name: {status, gpu_peak_mb, mean_deform_step_s, poll_max_used_mib,
      poll_total_mib, gpu_memory_limit_mb, pass_42500, reasons_42500}},
      'v0': {pass, gpu_peak_mb, flagged, reason},
-     'v1': {tf_mem_limit_mb, flagged, reason, extra_args},
-     'v2': {choice, step, tf_mem_limit_mb, head_flags, needs_ok, reason, extra_args, deform_n},
+     'v1': {tf_mem_limit_mb, flagged, reason, extra_args, t_step_s, train_hours},
+     'v2': {choice, step, tf_mem_limit_mb, head_flags, needs_ok, reason, extra_args, deform_n, tried,
+            t_step_s, train_hours},
      'v3': {deform_n, chunk, steps, t_step_s, tf_mem_limit_mb, head_flags, extra_args, flagged, reason,
             candidates},
      'fwd_dice': {headroom_ok, headroom_mib, note},
@@ -136,6 +166,8 @@ def select(records):
         ok, why = check(r, BASE_LIMIT_MB)
         configs[name] = {k: r.get(k) for k in ("status", "gpu_peak_mb", "mean_deform_step_s", "poll_max_used_mib",
                                                "poll_total_mib", "gpu_memory_limit_mb")}
+        if r.get("source"):
+            configs[name]["source"] = r["source"]
         configs[name].update(pass_42500=ok, reasons_42500=why)
     sel = {"rule": {"base_limit_mb": BASE_LIMIT_MB, "raised_limit_mb": RAISED_LIMIT_MB,
                     "tf_margin_mb": TF_MARGIN_MB, "poll_margin_mib": POLL_MARGIN_MIB,
@@ -170,6 +202,9 @@ def select(records):
     v2["extra_args"] = _join(BASE_ARGS, HEAD_ARGS, v2["head_flags"])
     sel["v2"] = v2
 
+    v2["t_step_s"] = _num((by.get(v2["choice"]) or {}).get("mean_deform_step_s")) if v2["choice"] else None
+    v2["train_hours"] = arm_hours(v2["t_step_s"])
+
     # V1
     ok1, why1 = check(by.get("v1"), BASE_LIMIT_MB)
     if ok1:
@@ -183,6 +218,8 @@ def select(records):
               "reason": "v1 fails at %d (%s) and v2_lim43500 did not meet rule (1): decide with Jay"
                         % (BASE_LIMIT_MB, "; ".join(why1))}
     v1["extra_args"] = _join(BASE_ARGS, "--lambda-fwd-ncc 1")
+    v1["t_step_s"] = _num((by.get("v1") or {}).get("mean_deform_step_s"))
+    v1["train_hours"] = arm_hours(v1["t_step_s"])
     sel["v1"] = v1
 
     # V0
@@ -244,20 +281,39 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--memory-json", required=True, help="collect_memory_runs.py --gpu-poll output")
     p.add_argument("--out", required=True, help="selection.json path")
+    p.add_argument("--reference-json", default=None,
+                   help="earlier job's template_memory.json: its v0 / V3 records fill names the "
+                        "--memory-json job did not measure (lt-memfix rerun of V1 / V2)")
     a = p.parse_args(argv)
-    try:
-        with open(a.memory_json) as f:
-            data = json.load(f)
-    except (IOError, OSError, ValueError) as e:
-        print("ERROR: cannot read %s: %s" % (a.memory_json, e), file=sys.stderr)
+
+    def load(path):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (IOError, OSError, ValueError) as e:
+            print("ERROR: cannot read %s: %s" % (path, e), file=sys.stderr)
+            return None, None
+        records = data.get("records") if isinstance(data, dict) else None
+        if not isinstance(records, list):
+            print("ERROR: %s has no 'records' list" % path, file=sys.stderr)
+            return None, None
+        return data, records
+
+    data, records = load(a.memory_json)
+    if records is None:
         return 2
-    records = data.get("records") if isinstance(data, dict) else None
-    if not isinstance(records, list):
-        print("ERROR: %s has no 'records' list" % a.memory_json, file=sys.stderr)
-        return 2
+    ref_data = None
+    if a.reference_json:
+        ref_data, ref_records = load(a.reference_json)
+        if ref_records is None:
+            return 2
+        records = merge_reference(records, ref_records)
     sel = select(records)
     sel["memory_json"] = os.path.abspath(a.memory_json)
     sel["job"] = data.get("job")
+    if ref_data is not None:
+        sel["reference_json"] = os.path.abspath(a.reference_json)
+        sel["reference_job"] = ref_data.get("job")
     out_dir = os.path.dirname(os.path.abspath(a.out))
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
@@ -265,11 +321,16 @@ def main(argv=None):
         json.dump(sel, f, indent=1)
     v2, v1, v3 = sel["v2"], sel["v1"], sel["v3"]
     for name, c in sel["configs"].items():
-        print("%-14s %-12s peak %-8s step %-7s %s" % (name, c["status"], c["gpu_peak_mb"], c["mean_deform_step_s"],
-                                                      "PASS" if c["pass_42500"] else "; ".join(c["reasons_42500"])))
+        print("%-14s %-12s peak %-8s step %-7s %s%s" % (
+            name, c["status"], c["gpu_peak_mb"], c["mean_deform_step_s"],
+            "PASS" if c["pass_42500"] else "; ".join(c["reasons_42500"]),
+            " [reference job]" if c.get("source") == "reference" else ""))
     print("V0: %s%s" % (sel["env"]["V0"], "  [FLAGGED: %s]" % sel["v0"]["reason"] if sel["v0"]["flagged"] else ""))
-    print("V1: %s%s" % (sel["env"]["V1"], "  [FLAGGED: %s]" % v1["reason"] if v1["flagged"] else ""))
-    print("V2: %s  (%s%s)" % (sel["env"]["V2"], v2["reason"], "; NEEDS %s" % v2["needs_ok"] if v2["needs_ok"] else ""))
+    print("V1: %s%s  (%d steps ~ %s h without validation)" % (
+        sel["env"]["V1"], "  [FLAGGED: %s]" % v1["reason"] if v1["flagged"] else "", ARM_STEPS, v1["train_hours"]))
+    print("V2: %s  (%s%s; %d steps ~ %s h without validation)" % (
+        sel["env"]["V2"], v2["reason"], "; NEEDS %s" % v2["needs_ok"] if v2["needs_ok"] else "", ARM_STEPS,
+        v2["train_hours"]))
     print("V3: %s" % (sel["env"]["V3"] if sel["env"]["V3"] else "[FLAGGED: %s]" % v3["reason"]))
     print("forward Dice headroom ok: %s (headroom %s MiB; stays off until Jay decides)"
           % (sel["fwd_dice"]["headroom_ok"], sel["fwd_dice"]["headroom_mib"]))

@@ -130,6 +130,18 @@ def _prepare(u, W, cfg, jac_fn):
     return W, w, S2, k
 
 
+def warped_inputs(u, images, onehot=None, lean_sampler=False):
+    """(W, warped one-hot or None): the warps `losses.deform_loss(return_warped=True[,
+    return_warped_onehot=True])` returns, recomputed from the fields (the Trainer's split
+    backward, lt-memfix): images (and one-hot) cast to float32 u's dtype, warped with the lean
+    sampler without an image gradient when ``lean_sampler``, else with the default sampler."""
+    u = losses._float(u)
+    kw = {"lean": True, "lean_images_grad": False} if lean_sampler else {}
+    W = diffeo.warp(tf.cast(losses._float(images), u.dtype), u, **kw)
+    P = None if onehot is None else diffeo.warp(tf.cast(onehot, u.dtype), u, **kw)
+    return W, P
+
+
 def _check_group(n, cfg):
     if n is None:
         raise ValueError("forward_terms needs a static group size")

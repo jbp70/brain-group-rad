@@ -2912,6 +2912,27 @@ class TestTemplateMemory(unittest.TestCase):
             n = {"v3_n16_c4": "16", "v3_n12_c4": "12", "v3_n8": "8"}.get(x[0], "4")
             self.assertEqual(x[1:7], ["1", self.HEADS.get(x[0], "fp32c16"), "d12hs", n, "64", "0"], x)
 
+    def test_memfix_rerun_reference_json(self):
+        """lt-memfix rerun: ONLY = the V1 / V2 set, REFERENCE_JSON passed to the selector."""
+        memfix = "v1,v2,v2_lim43500,v2_fp16,v2_c8,v2_fdice"
+        ref = os.path.join(self.tmp, "ref_template_memory.json")
+        r, calls = self.run_mem(ONLY=memfix, REFERENCE_JSON=ref)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)          # must exist in a real run
+        self.assertIsNone(calls)
+        self.assertIn("REFERENCE_JSON %s not found" % ref, r.stderr)
+        with open(ref, "w") as f:
+            f.write('{"records": []}\n')
+        r, calls = self.run_mem(ONLY=memfix, REFERENCE_JSON=ref)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(calls), 8, calls)               # 6 main.py runs + collector + selector
+        self.assertEqual([c.split("|--run-name|")[1].split("|")[0] for c in calls[:6]],
+                         ["v2", "v2_lim43500", "v2_fp16", "v2_c8", "v1", "v2_fdice"])     # list order kept
+        self.assertIn("scripts/template_memory_select.py|--memory-json|%s|--out|%s|--reference-json|%s|" % (
+            os.path.join(self.out, "template_memory.json"), os.path.join(self.out, "selection.json"), ref), calls[7])
+        r, calls = self.run_mem(ONLY="v0")                   # unset: no --reference-json
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("--reference-json", calls[-1])
+
     def test_time_budget_and_exit_codes(self):
         r, calls = self.run_mem(TIME_BUDGET_S="100", CONFIG_TIMEOUT="200")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

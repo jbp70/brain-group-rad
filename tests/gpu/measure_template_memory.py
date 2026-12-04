@@ -26,7 +26,8 @@ Configs (template part only; v0 = no template = the reference):
   v2_nojacgrad v2, --template-jacobian-grad false
 
 Modes:
-  trainer  the production `Trainer.train_step` (runtime/run.py, today's single tape)
+  trainer  the production `Trainer.train_step` (runtime/run.py) with --backward single (the
+           single tape of 311bc8c, the step-1 numbers) or split (the lt-memfix default)
   single   prototype of the same single-tape step (sanity: should match 'trainer')
   two      prototype of the two-pass backward (pass 1 = deform losses, pass 2 = recomputed decoder
            forward + composition + forward-template terms; pass 2 starts after every pass-1
@@ -204,7 +205,7 @@ def model_config(widths):
     return ModelConfig(**kw)
 
 
-def build(level, widths, config, n, amp, seed=0):
+def build(level, widths, config, n, amp, seed=0, backward="single"):
     """(trainer, batch tuple, group) of one configuration."""
     from data_loading import params as P
     from models import cascade as CS
@@ -237,7 +238,7 @@ def build(level, widths, config, n, amp, seed=0):
                       task_ratio={"deform": 1.0}, seed=seed, amp=bool(amp), lambda_pdice=1.0, lambda_dice_tmpl=1.0,
                       lambda_ncc_tmpl=1.0, lambda_ncc_pair=1.0, lambda_smooth=15.0, p_pdice=0.1, min_pairs="n",
                       max_pairs=64, pair_recompute=True, lean_sampler=True, lean_losses=True, task_grad_norm=12.0,
-                      train_parts="deform", template=tcfg,
+                      train_parts="deform", template=tcfg, template_backward=backward,
                       schedule=ScheduleConfig("constant", base_lr=1e-4, total_steps=1000, warmup_steps=0))
     opt = O.make_optimizer("adam", lr=1e-4, amp=bool(amp))
     tr = Trainer(model, opt, {"deform": fd.FixedGroupSource(group["batch"])}, S, cfg, cascade=frozen,
@@ -656,6 +657,9 @@ def main(argv=None):
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--scopes", default=None, choices=("true", "false"),
                     help="name-scope patches for the attribution (install_scopes); default = --profile")
+    ap.add_argument("--backward", default="single", choices=("single", "split"),
+                    help="TrainConfig.template_backward of the trainer mode (default single = the "
+                         "step-1 'trainer' numbers; split = the lt-memfix production step)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     configure_gpu(a.gpu_memory_limit_mb)
@@ -664,9 +668,10 @@ def main(argv=None):
     from data_loading import params as P
     amp = not a.mode.startswith("gradcheck")
     rec = {"level": a.level, "widths": a.widths, "config": a.config, "mode": a.mode, "n": a.n, "amp": amp,
+           "backward": a.backward,
            "voxels": int(np.prod(P.LEVEL_SHAPE[a.level])), "limit_mb": a.gpu_memory_limit_mb}
     try:
-        tr, batch, _ = build(a.level, a.widths, a.config, a.n, amp)
+        tr, batch, _ = build(a.level, a.widths, a.config, a.n, amp, backward=a.backward)
         if a.mode == "trainer":
             def run_step():
                 return tr.train_step("deform", batch)

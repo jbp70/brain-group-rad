@@ -75,6 +75,13 @@
 # lines (scripts/template_memory_select.py). OOM / timeout configs are results, not job failures:
 # the exit code is the collector's if non-zero, else the selector's.
 #
+# lt-memfix rerun (.agents/tasks/learned-template/memfix-report.md): the V1 / V2 configs with the
+# split template backward (TrainConfig.template_backward 'split', automatic for V1 / V2), V0 / V3
+# not re-measured: ONLY=v1,v2,v2_lim43500,v2_fp16,v2_c8,v2_fdice and REFERENCE_JSON = the earlier
+# job's template_memory.json (scripts/template_memory_select.py --reference-json: only its v0 / V3
+# records are used, so V0 / V3 are not flagged as unmeasured). REFERENCE_JSON (optional; empty =
+# none) must exist in a real run. Run it from a frozen code copy (REPO=<git archive copy>).
+#
 # DO NOT submit without Jay's approval; at most two active jobs (squeue -u jn85). Account qtim only.
 # Runs in parallel with the 4 h V2 smoke (Jay, Q7). Before sbatch, the log folder must exist:
 #   mkdir -p /autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/logs
@@ -95,6 +102,7 @@ VAL_EVERY="${VAL_EVERY:-8}"
 CONFIG_TIMEOUT="${CONFIG_TIMEOUT:-2400}"
 TIME_BUDGET_S="${TIME_BUDGET_S:-27000}"
 ONLY="${ONLY:-}"
+REFERENCE_JSON="${REFERENCE_JSON:-}"
 BGR_DRY_RUN="${BGR_DRY_RUN:-}"
 OUT="$PROJ/scratch/lt_mem/$JOB_ID"
 RUNS="$OUT/runs"
@@ -184,6 +192,9 @@ fi
     die "CASCADE_FROM $CASCADE_FROM is neither a checkpoint directory nor a prefix"
 [ -d "$LEVEL1_INIT" ] || [ -f "$LEVEL1_INIT.index" ] || \
     die "LEVEL1_INIT $LEVEL1_INIT is neither a checkpoint directory nor a prefix"
+[ -z "$REFERENCE_JSON" ] || [ -f "$REFERENCE_JSON" ] || die "REFERENCE_JSON $REFERENCE_JSON not found"
+REF_ARGS=()
+if [ -n "$REFERENCE_JSON" ]; then REF_ARGS=(--reference-json "$REFERENCE_JSON"); fi
 
 mkdir -p "$RUNS" "$PROJ/scratch/keras" "$PROJ/scratch/cuda_cache"
 export TMPDIR="$SCRATCH_ROOT/$JOB_ID"
@@ -267,7 +278,8 @@ singularity exec -B /autofs -B /cluster -B /space "$SIF" python scripts/collect_
 echo "finished collect_memory_runs exit code $crc"
 src=0
 singularity exec -B /autofs -B /cluster -B /space "$SIF" python scripts/template_memory_select.py \
-    --memory-json "$OUT/template_memory.json" --out "$OUT/selection.json" </dev/null || src=$?
+    --memory-json "$OUT/template_memory.json" --out "$OUT/selection.json" ${REF_ARGS[@]+"${REF_ARGS[@]}"} \
+    </dev/null || src=$?
 echo "finished template_memory_select exit code $src after $SECONDS s $(date -Is)"
 if [ "$crc" -ne 0 ]; then exit "$crc"; fi
 exit "$src"
