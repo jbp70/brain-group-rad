@@ -36,6 +36,12 @@ METHODS = [  # key, panel title, evaluation dir
     ("multimorph", "MultiMorph", "multimorph_baseline"),
     ("ours", "Ours", "r1_v3_gB_tta_flip8_rc2"),
 ]
+# Optional columns (learned-template study), only used when named in --methods.
+EXTRA_METHODS = [
+    ("ours_jacw", "Ours, Jac.-weighted", "r1_v3_gB_tta_flip8_rc2_jacw"),
+    ("ours_v3", "Ours + learned (V3)", "r1_v3_gB_lt_v3_n8_tta_flip8_rc2"),
+    ("ours_v2", "Ours V2 + learned", "r1_v3_gB_lt_v2_tta_flip8_rc2"),
+]
 DEFAULT_ZOOMS = ["axial:28,73,-12,24", "axial:-35,15,-30,10", "coronal:-62,-12,-32,8"]
 ZOOM_COLORS = ["#00c8ff", "#ff9a00", "#ff3cc8", "#7CFC00"]
 
@@ -197,7 +203,7 @@ def main():
     from matplotlib import gridspec, patches
     plt.rcParams["font.family"] = a.font
 
-    table = {m[0]: m for m in METHODS}
+    table = {m[0]: m for m in METHODS + EXTRA_METHODS}
     keys = [k.strip() for k in a.methods.split(",") if k.strip()]
     for k in keys:
         if k not in table:
@@ -326,7 +332,7 @@ def main():
                     sp.set_linewidth(a.box_lw * 1.5)
             if ri == 0:
                 ax.set_title(table[k][1], fontsize=fs + 1, pad=2,
-                             fontweight="bold" if k == "ours" else "normal")
+                             fontweight="bold" if k.startswith("ours") else "normal")
             if ci == 0:
                 if a.row_names:
                     names = a.row_names.split("|")
