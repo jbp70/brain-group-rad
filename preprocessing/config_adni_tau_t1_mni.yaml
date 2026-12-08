@@ -1,0 +1,40 @@
+# ADNI tau PET population-template experiment: the baseline T1s re-registered affinely (12 DOF) to
+# MNI152 1 mm with ANTs, with the lumir_ants recipe (config_lumir_ants.yaml, registration block copied
+# verbatim). Input = the PROCESSED centroid T1s data/processed/adni_tau_t1/<pid>_T1w/image.nii.gz
+# (manifest from `scripts/adni_tau_mni.py t1-manifest`, dataset adni_tau_t1_mni, contrast T1w,
+# skull_stripped / bias_corrected true, in_template_space false): only register (antsRegistration
+# Rigid + Affine, MI) -> one resampling onto the LUMIR grid -> p99.5 normalisation -> QC.
+# The manifest has NO labels: the pipeline would resample them with ANTs GenericLabel, not nearest
+# neighbour. `scripts/adni_tau_mni.py t1-finish` resamples labels_synthseg nearest-neighbour with the
+# recorded affine_to_template.mat, writes labels_train18 and checks the .mat convention (mni_check.json).
+# Kept per case in <out-root>/adni_tau_t1_mni/<pid>_T1w/: image.nii.gz, affine_to_template.mat
+# (ITK, fixed MNI152 1 mm -> moving processed centroid T1), meta.json, qc.json.
+#   P=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
+#   REPO=$C STEP=t1-manifest sbatch --time=00:15:00 slurm/adni_tau_mni.sh      # -> $P/data/manifests/adni_tau_t1_mni.csv
+#   sbatch --array=0-3%2 --cpus-per-task=6 --mem=24G --time=03:00:00 \
+#       --export=ALL,REPO_DIR=$C,CONFIG=$C/preprocessing/config_adni_tau_t1_mni.yaml,MANIFEST=$P/data/manifests/adni_tau_t1_mni.csv,CHUNK_SIZE=51 \
+#       $C/preprocessing/slurm/run_array.sh
+#   REPO=$C STEP=t1-qc sbatch --time=00:30:00 slurm/adni_tau_mni.sh
+#   REPO=$C STEP=t1-finish sbatch --time=02:00:00 slurm/adni_tau_mni.sh
+target_dir: /autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/data/target_grid
+
+# 4-level schedule (antsRegistrationSyN.sh values). The 3-level default of config.py
+# (1000x500x250, 4x2x1, 2x1x0vox) makes ANTs 2.4.4 segfault (signal 11) at the start of the
+# Affine stage after the Rigid stage, on every LUMIR case tried (glacier, 2026-11-14; any thread
+# count, --float 0/1, collapse 0/1, seed, sampling). 4 levels: no crash, ~1 min per case on 6 threads.
+registration:
+  backend: ants
+  ants:
+    transform: Affine
+    random_seed: 42
+    use_masks: false
+    convergence: "[1000x500x250x100,1e-6,10]"
+    shrink_factors: "8x4x2x1"
+    smoothing_sigmas: "3x2x1x0vox"
+    # Image resampling kernel (antsApplyTransforms -n; labels always GenericLabel). Linear
+    # visibly smoothed the images (one extra interpolation of the organisers' LUMIR array);
+    # windowed sinc keeps them sharp. Slight undershoot at the brain edge is clipped to 0 by the
+    # normalisation.
+    image_interp: LanczosWindowedSinc
+
+outputs: {keep_work: false, save_mask: false, save_qc_png: false}
