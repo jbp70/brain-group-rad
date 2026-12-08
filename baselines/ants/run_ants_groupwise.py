@@ -31,6 +31,11 @@ Defaults per type (override with --ants-args, appended last so they win):
                 already bias corrected), -c 2 -j <cpus> local parallel, ITK threads 1 per registration
     --no-linear deformable for pre-aligned inputs: -r 0 -l 0 (SyN only; 0GenericAffine.mat = identity),
                 results in <out>/deformable_nolinear/
+    --resume-iterations  with --type deformable --no-linear only: one -i 1 call per template
+                iteration, iteration k > 1 started from iteration k - 1's template (-z), marker
+                <out>/deformable_nolinear/work/iterations.json; a resubmission of the identical command
+                continues after the last finished iteration (template_construction_resumable).
+                Checked against one continuous call by --self-test-resume.
 
 Patient-level mode (--groups-dir, MIRIAD; rigid / affine only): one template construction per group
 file of ``python -m evaluation.groups write-groups``, --parallel-groups patients at a time with
@@ -199,6 +204,86 @@ def template_construction(ants, subs, work, ttype, iterations, cpus, extra, log_
     ants.run(args, cwd=work, logfile=log_path)
 
 
+ITER_MARKER = "iterations.json"
+
+
+class ResumeError(ValueError):
+    """--resume-iterations refused: wrong type, or the marker belongs to a different run."""
+
+
+def check_resumable(ttype, no_linear):
+    if ttype != "deformable" or not no_linear:
+        raise ResumeError("--resume-iterations needs --type deformable --no-linear (linear types and the "
+                          "linear stages of deformable would redo the -r 1 rigid initialisation on every call)")
+
+
+def read_iterations_marker(work):
+    p = os.path.join(work, ITER_MARKER)
+    if not os.path.isfile(p):
+        return None
+    with open(p) as f:
+        return json.load(f)
+
+
+def _write_json_atomic(obj, path):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
+def template_construction_resumable(ants, subs, work, ttype, iterations, cpus, extra, log_path, no_linear):
+    """Template construction resumable per iteration (deformable + no_linear only).
+
+    Runs one ``antsMultivariateTemplateConstruction2.sh -i 1`` per template iteration; iteration k > 1
+    starts from the template of iteration k - 1 via ``-z <abs path of work/iter_<k-1>/T_template0.nii.gz>``
+    (ANTs' initial-template option; the script wants the full path). This is the same algorithm as
+    one ``-i N`` call with ``-r 0 -l 0``: every iteration registers all inputs to the current template,
+    then averages the warped inputs and applies the shape update; iteration 1 starts from the plain
+    average of the inputs (no -z) like the continuous call. The per-subject transforms in ``work``
+    are those of the last finished iteration, as after one ``-i N`` call.
+
+    Marker ``work/iterations.json`` (written atomically after each iteration): {version 1,
+    iterations_total, subjects, args, done: [{iteration, seconds, template, end}]}. A resubmission of
+    the identical command continues after the last finished iteration, so a restart loses at most
+    the iteration that was running. A marker of a different run (subjects or args differ) raises
+    ResumeError. Returns the summed seconds of all recorded iterations (also those of earlier jobs)."""
+    check_resumable(ttype, no_linear)
+    os.makedirs(work, exist_ok=True)
+    marker_path = os.path.join(work, ITER_MARKER)
+    dirs = [s["dir"] for s in subs]
+    args = [str(a) for a in PRESETS[ttype] + list(extra)]
+    marker = read_iterations_marker(work)
+    if marker is not None:
+        if marker.get("subjects") != dirs or marker.get("args") != args:
+            raise ResumeError("%s belongs to a different run (subjects or args differ); use another --out "
+                              "or remove the work folder" % marker_path)
+    else:
+        marker = {"version": 1, "iterations_total": int(iterations), "subjects": dirs, "args": args, "done": []}
+    marker["iterations_total"] = int(iterations)
+    _write_json_atomic(marker, marker_path)
+    start_k = len(marker["done"]) + 1
+    if start_k > 1:
+        log("resume: %d of %d template iterations already done (%s)" % (start_k - 1, iterations, marker_path))
+    for k in range(start_k, int(iterations) + 1):
+        extra_k = list(extra)
+        if k > 1:
+            extra_k += ["-z", os.path.abspath(os.path.join(work, "iter_%d" % (k - 1), PREFIX + "template0.nii.gz"))]
+        log("template iteration %d/%d" % (k, iterations))
+        t0 = time.time()
+        template_construction(ants, subs, work, ttype, 1, cpus, extra_k, log_path, no_linear)
+        sec = time.time() - t0
+        idir = os.path.join(work, "iter_%d" % k)
+        os.makedirs(idir, exist_ok=True)
+        dst = os.path.join(idir, PREFIX + "template0.nii.gz")
+        shutil.copyfile(os.path.join(work, PREFIX + "template0.nii.gz"), dst)
+        marker["done"].append({"iteration": k, "seconds": sec, "template": os.path.abspath(dst),
+                               "end": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        _write_json_atomic(marker, marker_path)
+        log("template iteration %d/%d done: %s" % (k, iterations, hms(sec)))
+    return float(sum(d["seconds"] for d in marker["done"]))
+
+
 def transforms_of(work, ttype, j, name):
     base = os.path.join(work, "%s%s%d" % (PREFIX, name, j))
     aff = base + "0GenericAffine.mat"
@@ -312,8 +397,11 @@ def hms(s):
 
 
 def run_type(ants, subs, out, ttype, iterations, cpus, extra, skip_template=False, info=None,
-             no_linear=False, name=None):
-    """Template construction + conversion, timed. Results in <out>/<name or type>/."""
+             no_linear=False, name=None, resume_iterations=False):
+    """Template construction + conversion, timed. Results in <out>/<name or type>/.
+
+    resume_iterations: template_construction_resumable (one ANTs call per iteration, marker
+    work/iterations.json); template_construction_s is then the sum over all recorded iterations."""
     d = os.path.join(out, name or ttype)
     work = os.path.join(d, "work")
     os.makedirs(work, exist_ok=True)
@@ -322,6 +410,10 @@ def run_type(ants, subs, out, ttype, iterations, cpus, extra, skip_template=Fals
         prev = os.path.join(d, "timing.json")
         t_tpl = json.load(open(prev))["template_construction_s"] if os.path.isfile(prev) else None
         log("template construction skipped (reusing %s)" % work)
+    elif resume_iterations:
+        t_tpl = template_construction_resumable(ants, subs, work, ttype, iterations, cpus, extra,
+                                                os.path.join(work, "ants_template_construction.log"), no_linear)
+        log("template construction done: %s (sum over iterations)" % hms(t_tpl))
     else:
         template_construction(ants, subs, work, ttype, iterations, cpus, extra,
                               os.path.join(work, "ants_template_construction.log"), no_linear)
@@ -341,6 +433,11 @@ def run_type(ants, subs, out, ttype, iterations, cpus, extra, skip_template=Fals
                 "cpus parallel registrations of 1 thread each); conversion = our export to the "
                 "evaluation format (not part of the method). cpu_h = wall x allocated CPUs.",
     }
+    resume_info = {}
+    if resume_iterations and not skip_template:
+        marker = read_iterations_marker(work) or {"done": []}
+        resume_info = {"resume_iterations": True, "iteration_s": [r["seconds"] for r in marker["done"]]}
+        timing.update(resume_info)
     with open(os.path.join(d, "timing.json"), "w") as f:
         json.dump(timing, f, indent=2)
     meta = dict(info or {})
@@ -348,6 +445,7 @@ def run_type(ants, subs, out, ttype, iterations, cpus, extra, skip_template=Fals
                 ants_args=(["-r", "0", "-l", "0"] if no_linear else ["-r", "1"]) + PRESETS[ttype] + list(extra),
                 timing=timing, checks_pass=checks["pass"],
                 convention="--components xyz --signs +++ --units mm")
+    meta.update(resume_info)
     with open(os.path.join(d, "run_info.json"), "w") as f:
         json.dump(meta, f, indent=2)
     log("TIMING %s: template construction %s (%s CPU-h on %d CPUs), conversion %s, total %s" % (
@@ -458,6 +556,88 @@ def run_groups(ants, a, ttype, info=None):
 
 
 # ------------------------------------------------------------------ self-test
+def _synthetic_blob(rng, shape):
+    """Sum of 30 random Gaussian blobs (max 1000) and the voxel index grid [3, X, Y, Z]."""
+    xx = np.indices(shape).astype(np.float32)
+    blob = np.zeros(shape, np.float32)
+    for _ in range(30):
+        ctr = rng.uniform(6, np.array(shape) - 6)
+        blob += np.exp(-((xx - ctr[:, None, None, None]) ** 2).sum(0) / (2 * rng.uniform(2, 5) ** 2))
+    blob *= 1000.0 / blob.max()
+    return xx, blob
+
+
+def _synthetic_subjects(proc, blob, affine, xx, rng, n):
+    """Processed dataset S<i>_T1w/{image, labels_dkt31aseg}.nii.gz: blob pulled through a known
+    affine about the centre per subject."""
+    lab0 = np.digitize(blob, np.quantile(blob, [0.5, 0.7, 0.85, 0.95])).astype(np.int32)
+    ctr = (np.array(blob.shape) - 1) / 2.0
+    for i in range(n):
+        A = np.eye(4)
+        A[:3, :3] += rng.uniform(-0.06, 0.06, (3, 3))
+        A[:3, 3] = rng.uniform(-3, 3, 3) + ctr - A[:3, :3] @ ctr
+        disp = np.moveaxis(np.einsum("ij,j...->i...", A[:3, :3], xx) + A[:3, 3, None, None, None] - xx, 0, -1)
+        dd = os.path.join(proc, "S%d_T1w" % i)
+        os.makedirs(dd)
+        save_nii(F.warp(blob, disp, 1), affine, os.path.join(dd, "image.nii.gz"))
+        save_nii(F.warp(lab0, disp, 0), affine, os.path.join(dd, "labels_dkt31aseg.nii.gz"))
+
+
+def self_test_resume(ants, keep=False):
+    """--resume-iterations on synthetic data (3 subjects, deformable --no-linear, 2 iterations):
+    run A = one continuous -i 2 call, run B = the resumable path in two calls (iterations 1, then
+    iterations 2 = a simulated restart). B's second call must run only iteration 2, B's template
+    must match A's (NCC > 0.99) and B's conversion must pass its checks."""
+    rng = np.random.RandomState(1)
+    ok = True
+
+    def check(name, cond, val):
+        nonlocal ok
+        ok &= bool(cond)
+        log("%-60s %s  (%s)" % (name, "PASS" if cond else "FAIL", val))
+
+    tmp = tempfile.mkdtemp(prefix="ants_selftest_resume_")
+    shape = (40, 48, 36)
+    affine = np.diag([1.0, 1.0, 1.0, 1.0])
+    affine[:3, 3] = (-20, -30, -10)
+    xx, blob = _synthetic_blob(rng, shape)
+    proc = os.path.join(tmp, "processed")
+    _synthetic_subjects(proc, blob, affine, xx, rng, 3)
+    subs = find_subjects(proc, "dkt31aseg")
+    small = ["-q", "20x10x5", "-f", "4x2x1", "-s", "2x1x0vox"]
+    t = time.time()
+    wa = os.path.join(tmp, "A", "work")
+    template_construction(ants, subs, wa, "deformable", 2, 2, small,
+                          os.path.join(wa, "ants_template_construction.log"), no_linear=True)
+    check("continuous -i 2 ran (%.0f s)" % (time.time() - t), os.path.isfile(os.path.join(wa, PREFIX + "template0.nii.gz")), "")
+    db = os.path.join(tmp, "B")
+    wb = os.path.join(db, "work")
+    lb = os.path.join(wb, "ants_template_construction.log")
+    t = time.time()
+    template_construction_resumable(ants, subs, wb, "deformable", 1, 2, small, lb, True)
+    it1 = os.path.join(wb, "iter_1", PREFIX + "template0.nii.gz")
+    m1 = os.path.getmtime(it1)
+    template_construction_resumable(ants, subs, wb, "deformable", 2, 2, small, lb, True)
+    marker = read_iterations_marker(wb)
+    calls = [ln for ln in open(lb) if ln.startswith("$ ") and "antsMultivariateTemplateConstruction2.sh" in ln]
+    check("resumable: 2 calls, marker iterations [1, 2] (%.0f s)" % (time.time() - t),
+          [r["iteration"] for r in marker["done"]] == [1, 2] and len(calls) == 2, [r["iteration"] for r in marker["done"]])
+    check("resumable: restart ran only iteration 2 (iter_1 untouched, -z on call 2 only)",
+          os.path.getmtime(it1) == m1 and " -z " not in calls[0] and (" -z %s " % it1) in calls[1], "")
+    ta = np.asarray(nib.load(os.path.join(wa, PREFIX + "template0.nii.gz")).dataobj, np.float64)
+    tb = np.asarray(nib.load(os.path.join(wb, PREFIX + "template0.nii.gz")).dataobj, np.float64)
+    m = (ta != 0) | (tb != 0)
+    ncc = float(np.corrcoef(ta[m], tb[m])[0, 1])
+    check("template NCC(continuous, resumable)", ncc > 0.99, round(ncc, 5))
+    c = convert(ants, subs, wb, db, "deformable")
+    check("resumable: conversion checks pass", c["pass"], c["min_ncc_vs_ants_warped"])
+    log("self-test files: %s" % tmp)
+    if not keep and ok:
+        shutil.rmtree(tmp, ignore_errors=True)
+    log("SELF-TEST RESUME %s" % ("PASSED" if ok else "FAILED"))
+    return ok
+
+
 def self_test(ants, keep=False, linear_only=False):
     """ANTs conversions on synthetic data: a known affine through antsApplyTransforms, then small
     real affine and SyN template constructions (4 subjects, 40x48x36 voxels), then the patient-level
@@ -474,12 +654,7 @@ def self_test(ants, keep=False, linear_only=False):
     shape = (40, 48, 36)
     affine = np.diag([1.0, 1.0, 1.0, 1.0])
     affine[:3, 3] = (-20, -30, -10)
-    xx = np.indices(shape).astype(np.float32)
-    blob = np.zeros(shape, np.float32)
-    for _ in range(30):
-        ctr = rng.uniform(6, np.array(shape) - 6)
-        blob += np.exp(-((xx - ctr[:, None, None, None]) ** 2).sum(0) / (2 * rng.uniform(2, 5) ** 2))
-    blob *= 1000.0 / blob.max()
+    xx, blob = _synthetic_blob(rng, shape)
     ref = os.path.join(tmp, "ref.nii.gz")
     save_nii(blob, affine, ref)
 
@@ -500,18 +675,7 @@ def self_test(ants, keep=False, linear_only=False):
 
     # 2. synthetic processed dataset: subject = base pulled through a known affine about the centre
     proc = os.path.join(tmp, "processed")
-    lab0 = np.digitize(blob, np.quantile(blob, [0.5, 0.7, 0.85, 0.95])).astype(np.int32)
-    ctr = (np.array(shape) - 1) / 2.0
-    subs = []
-    for i in range(4):
-        A = np.eye(4)
-        A[:3, :3] += rng.uniform(-0.06, 0.06, (3, 3))
-        A[:3, 3] = rng.uniform(-3, 3, 3) + ctr - A[:3, :3] @ ctr
-        disp = np.moveaxis(np.einsum("ij,j...->i...", A[:3, :3], xx) + A[:3, 3, None, None, None] - xx, 0, -1)
-        dd = os.path.join(proc, "S%d_T1w" % i)
-        os.makedirs(dd)
-        save_nii(F.warp(blob, disp, 1), affine, os.path.join(dd, "image.nii.gz"))
-        save_nii(F.warp(lab0, disp, 0), affine, os.path.join(dd, "labels_dkt31aseg.nii.gz"))
+    _synthetic_subjects(proc, blob, affine, xx, rng, 4)
     subs = find_subjects(proc, "dkt31aseg")
     out = os.path.join(tmp, "out")
     small = {"affine": ["-q", "100x50x20", "-f", "4x2x1", "-s", "2x1x0vox"],
@@ -614,7 +778,7 @@ def self_test(ants, keep=False, linear_only=False):
 
 
 # ------------------------------------------------------------------ main
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--self-test", action="store_true", help="synthetic checks (needs ANTs, ~5-15 min)")
     ap.add_argument("--keep-self-test", action="store_true")
@@ -648,14 +812,30 @@ def main():
                     help="deformable only: skip all rigid / affine alignment (-r 0 -l 0), for inputs that "
                          "are already affinely aligned (e.g. processed Mindboggle); results in "
                          "<out>/deformable_nolinear/")
-    a = ap.parse_args()
+    ap.add_argument("--resume-iterations", action="store_true",
+                    help="deformable --no-linear only: one ANTs call per template iteration (-i 1, -z <previous "
+                         "template>) with the marker <out>/deformable_nolinear/work/iterations.json; resubmit the "
+                         "identical command to continue after the last finished iteration")
+    ap.add_argument("--self-test-resume", action="store_true",
+                    help="synthetic check of --resume-iterations (needs ANTs, ~5-10 min): continuous -i 2 vs "
+                         "two resumable calls")
+    a = ap.parse_args(argv)
 
+    if a.resume_iterations and a.groups_dir:
+        ap.error("--resume-iterations does not apply to --groups-dir")
     ants = Ants(a.ants_path, threads=1)
     if a.self_test:
         sys.exit(0 if self_test(ants, a.keep_self_test, a.self_test_linear_only) else 1)
+    if a.self_test_resume:
+        sys.exit(0 if self_test_resume(ants, a.keep_self_test) else 1)
     for k in ("type", "processed_dir", "out"):
         if not getattr(a, k):
             ap.error("--%s is required" % k.replace("_", "-"))
+    if a.resume_iterations:
+        try:
+            check_resumable(a.type, a.no_linear)
+        except ResumeError as e:
+            ap.error(str(e))
     if a.groups_dir:
         if a.type == "deformable" or a.no_linear:
             ap.error("--groups-dir supports --type rigid / affine only")
@@ -673,6 +853,15 @@ def main():
     if a.no_linear and a.type != "deformable":
         ap.error("--no-linear only applies to --type deformable")
     name = "deformable_nolinear" if a.no_linear else a.type
+    if a.resume_iterations:
+        try:
+            c = run_type(ants, subs, a.out, a.type, a.iterations, max(1, a.cpus), extra, a.skip_template, info,
+                         no_linear=a.no_linear, name=name, resume_iterations=True)
+        except ResumeError as e:
+            log("ERROR: %s" % e)
+            sys.exit(2)
+        log("done: %s/%s (checks %s)" % (a.out, name, "PASS" if c["pass"] else "FAIL"))
+        sys.exit(0 if c["pass"] else 4)
     c = run_type(ants, subs, a.out, a.type, a.iterations, max(1, a.cpus), extra, a.skip_template, info,
                  no_linear=a.no_linear, name=name)
     log("done: %s/%s (checks %s)" % (a.out, name, "PASS" if c["pass"] else "FAIL"))

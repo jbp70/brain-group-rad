@@ -51,6 +51,11 @@
 #                 kept in $TMPDIR during the run (~16.7 GB at N 101). Checks 1a-1c never re-center
 #   SKIP_CHECKS   1 skips checks 1a-1c (default empty: run them), e.g. for the flip8 arm of
 #                 slurm/tta_mindboggle.sh, whose TTA-none arm ran them in the same job
+#   LABEL_NAME    labels_<name>.nii.gz of the processed subjects, e.g. synthseg for the ADNI tau sets
+#                 (default empty: no flag, predict.py / evaluation default dkt31aseg)
+#   SUBJECTS_FILE subject list (names or folder names), e.g. a seeded N 101 subset (default empty: no
+#                 flag, all subjects). Both reach steps 1a-1c, 2 and both evaluation calls of step 3
+#                 (right after --processed-dir)
 #   ALLOW_UNTRAINED_SKIP  1 adds --allow-untrained-skip (run a skip the chain never trained with;
 #                 default empty: such a selection is refused with exit 2). Step 1c (affine+deform)
 #                 is refused for LEVELS 2,1 / 2 / 1 on checkpoints whose linear level 4 was never
@@ -89,6 +94,11 @@ TTA=${TTA:-none}
 TTA_LEVELS=${TTA_LEVELS:-}
 SKIP_CHECKS=${SKIP_CHECKS:-}
 RECENTER=${RECENTER:-}
+LABEL_NAME=${LABEL_NAME:-}
+SUBJECTS_FILE=${SUBJECTS_FILE:-}
+SEL_FLAGS=""
+if [ -n "$LABEL_NAME" ]; then SEL_FLAGS="--label-name $LABEL_NAME"; fi
+if [ -n "$SUBJECTS_FILE" ]; then SEL_FLAGS="$SEL_FLAGS --subjects-file $SUBJECTS_FILE"; fi
 TTA_FLAGS="--tta $TTA"
 if [ -n "$TTA_LEVELS" ]; then TTA_FLAGS="$TTA_FLAGS --tta-levels $TTA_LEVELS"; fi
 RECENTER_FLAGS=""
@@ -108,29 +118,34 @@ INV="$FIELDS/{subject_dir}_inv.nii.gz"
 MOVED="$FIELDS/{subject_dir}_moved.nii.gz"
 CONV="--components xyz --signs +++ --units mm"
 
-# $CHECK_CHUNKS (and $LEVEL_FLAGS, $TTA_FLAGS, $RECENTER_FLAGS, $EXTRA, $CONV) are expanded unquoted on purpose: word splitting turns them into flags.
+# $CHECK_CHUNKS (and $SEL_FLAGS, $LEVEL_FLAGS, $TTA_FLAGS, $RECENTER_FLAGS, $EXTRA, $CONV) are expanded unquoted on purpose: word splitting turns them into flags.
 if [ "$SKIP_CHECKS" != "1" ]; then
 echo "=== 1a check-streaming float32 ($BRANCHES, gate) ==="
 # shellcheck disable=SC2086
-singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py check-streaming --checkpoint "$CKPT" --processed-dir "$PROCESSED" --grid-reference "$GRID_REF" --precision float32 --n-subjects "$N_CHECK" $CHECK_CHUNKS $LEVEL_FLAGS --branches "$BRANCHES" --out "$OUT/check_streaming_f32.json" </dev/null || exit $?
+singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py check-streaming --checkpoint "$CKPT" --processed-dir "$PROCESSED" $SEL_FLAGS --grid-reference "$GRID_REF" --precision float32 --n-subjects "$N_CHECK" $CHECK_CHUNKS $LEVEL_FLAGS --branches "$BRANCHES" --out "$OUT/check_streaming_f32.json" </dev/null || exit $?
 echo "=== 1b check-streaming checkpoint precision ($BRANCHES, record) ==="
 # shellcheck disable=SC2086
-singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py check-streaming --checkpoint "$CKPT" --processed-dir "$PROCESSED" --grid-reference "$GRID_REF" --precision checkpoint --n-subjects "$N_CHECK" $CHECK_CHUNKS $LEVEL_FLAGS --branches "$BRANCHES" --out "$OUT/check_streaming_fp16.json" </dev/null || echo "WARNING: fp16 streaming check rc $? (non-blocking), see $OUT/check_streaming_fp16.json"
+singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py check-streaming --checkpoint "$CKPT" --processed-dir "$PROCESSED" $SEL_FLAGS --grid-reference "$GRID_REF" --precision checkpoint --n-subjects "$N_CHECK" $CHECK_CHUNKS $LEVEL_FLAGS --branches "$BRANCHES" --out "$OUT/check_streaming_fp16.json" </dev/null || echo "WARNING: fp16 streaming check rc $? (non-blocking), see $OUT/check_streaming_fp16.json"
 echo "=== 1c check-streaming float32 (affine+deform, record) ==="
 # shellcheck disable=SC2086
-singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py check-streaming --checkpoint "$CKPT" --processed-dir "$PROCESSED" --grid-reference "$GRID_REF" --precision float32 --n-subjects "$N_CHECK" $CHECK_CHUNKS $LEVEL_FLAGS --branches affine+deform --out "$OUT/check_streaming_affine_deform_f32.json" </dev/null || echo "WARNING: affine+deform streaming check rc $? (non-blocking), see $OUT/check_streaming_affine_deform_f32.json"
+singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py check-streaming --checkpoint "$CKPT" --processed-dir "$PROCESSED" $SEL_FLAGS --grid-reference "$GRID_REF" --precision float32 --n-subjects "$N_CHECK" $CHECK_CHUNKS $LEVEL_FLAGS --branches affine+deform --out "$OUT/check_streaming_affine_deform_f32.json" </dev/null || echo "WARNING: affine+deform streaming check rc $? (non-blocking), see $OUT/check_streaming_affine_deform_f32.json"
 else
 echo "checks 1a-1c skipped (SKIP_CHECKS=1; run in the TTA-none arm of the same job)"
 fi
 echo "=== 2 predict.py run ($BRANCHES, tta $TTA, recenter ${RECENTER:-off}) ==="
 # shellcheck disable=SC2086
-singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py run --checkpoint "$CKPT" --processed-dir "$PROCESSED" --grid-reference "$GRID_REF" --branches "$BRANCHES" --out "$FIELDS" $LEVEL_FLAGS $TTA_FLAGS $RECENTER_FLAGS $EXTRA </dev/null || exit $?
+singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" predict.py run --checkpoint "$CKPT" --processed-dir "$PROCESSED" $SEL_FLAGS --grid-reference "$GRID_REF" --branches "$BRANCHES" --out "$FIELDS" $LEVEL_FLAGS $TTA_FLAGS $RECENTER_FLAGS $EXTRA </dev/null || exit $?
 echo "=== 3 evaluation check-convention + template metrics ==="
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation check-convention --processed-dir "$PROCESSED" --fwd "$FWD" --inv "$INV" --moved "$MOVED" --out "$OUT/convention.json" </dev/null || exit $?
 # shellcheck disable=SC2086
-singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation run --processed-dir "$PROCESSED" --method "$NAME" --fwd "$FWD" --inv "$INV" --atlas "$FIELDS/atlas.nii.gz" --atlas-seg "$FIELDS/atlas_seg.nii.gz" $CONV --pairs "$EVAL_PAIRS" --workers 3 --out "$OUT/eval_template" $EVAL_EXTRA </dev/null || exit $?
+singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation check-convention --processed-dir "$PROCESSED" $SEL_FLAGS --fwd "$FWD" --inv "$INV" --moved "$MOVED" --out "$OUT/convention.json" </dev/null || exit $?
+# shellcheck disable=SC2086
+singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' predict "$REPO" -m evaluation run --processed-dir "$PROCESSED" $SEL_FLAGS --method "$NAME" --fwd "$FWD" --inv "$INV" --atlas "$FIELDS/atlas.nii.gz" --atlas-seg "$FIELDS/atlas_seg.nii.gz" $CONV --pairs "$EVAL_PAIRS" --workers 3 --out "$OUT/eval_template" $EVAL_EXTRA </dev/null || exit $?
+EVAL_SEL=""
+if [ -n "$SEL_FLAGS" ]; then EVAL_SEL=" PROCESSED=$PROCESSED"; fi
+if [ -n "$SUBJECTS_FILE" ]; then EVAL_SEL="$EVAL_SEL SUBJECTS_FILE=$SUBJECTS_FILE"; fi
+if [ -n "$LABEL_NAME" ]; then EVAL_SEL="$EVAL_SEL EXTRA='--label-name $LABEL_NAME'"; fi
 echo "Full pairwise evaluation (basic partition; ask Jay before submitting):"
-echo "  METHOD=$NAME FWD='$FWD' INV='$INV' ATLAS=$FIELDS/atlas.nii.gz ATLAS_SEG=$FIELDS/atlas_seg.nii.gz CONV=\"$CONV\" sbatch slurm/eval_mindboggle.sh"
+echo "  METHOD=$NAME FWD='$FWD' INV='$INV' ATLAS=$FIELDS/atlas.nii.gz ATLAS_SEG=$FIELDS/atlas_seg.nii.gz CONV=\"$CONV\"$EVAL_SEL sbatch slurm/eval_mindboggle.sh"
 echo "finished predict_mindboggle exit code 0"
 exit 0

@@ -21,7 +21,7 @@ cd "$REPO"
 source ~/miniconda3/etc/profile.d/conda.sh
 export PYTHONDONTWRITEBYTECODE=1
 
-PYFILES="models/*.py data_loading/*.py runtime/*.py main.py tests/*.py tests/gpu/*.py scripts/memory_model.py scripts/step_times_from_metrics.py slurm/sweep_level4.py scripts/summarize_runs.py scripts/collect_memory_runs.py scripts/synth_preview.py scripts/compare_synth_eval.py scripts/compare_tta.py scripts/compare_checkpoint_parts.py scripts/make_subsets.py scripts/template_loo.py scripts/template_detail.py scripts/template_memory_select.py scripts/template_ncurve_table.py scripts/adni_tau_mni.py predict.py eval_synth.py inference/*.py evaluation/*.py"
+PYFILES="models/*.py data_loading/*.py runtime/*.py main.py tests/*.py tests/gpu/*.py scripts/memory_model.py scripts/step_times_from_metrics.py slurm/sweep_level4.py scripts/summarize_runs.py scripts/collect_memory_runs.py scripts/synth_preview.py scripts/compare_synth_eval.py scripts/compare_tta.py scripts/compare_checkpoint_parts.py scripts/make_subsets.py scripts/template_loo.py scripts/template_detail.py scripts/template_memory_select.py scripts/template_ncurve_table.py scripts/adni_tau_mni.py baselines/multimorph/run_multimorph_group.py baselines/ants/run_ants_groupwise.py predict.py eval_synth.py inference/*.py evaluation/*.py"
 # Login-node helpers (retrain-prereqs design 7.4): Python 3.6 syntax, stdlib only.
 PY36FILES="slurm/sweep_level4.py scripts/summarize_runs.py"
 status=0
@@ -47,7 +47,7 @@ python -c "import data_loading.params, data_loading.dali_loader as d; print('dat
 python -c "import runtime.args, runtime.schedulers, sys; assert 'tensorflow' not in sys.modules; print('runtime.args / runtime.schedulers import without TF')" || status=1
 python main.py --help >/dev/null && echo "main.py --help OK (no TF)" || status=1
 python -c "import sys, eval_synth; assert 'tensorflow' not in sys.modules" && python eval_synth.py --help >/dev/null && echo "eval_synth.py --help OK (no TF)" || status=1
-for s in tests/gpu/run_verify_glacier.sh tests/gpu/run_overfit_glacier.sh slurm/train_debug.sh slurm/m7_three_task.sh slurm/m8_memory.sh slurm/m8_level2_cascade.sh slurm/m9_memory.sh slurm/m9_level1_cascade.sh slurm/m10_batch_memory.sh slurm/m10_batch_memory_capped.sh slurm/m11_random_sources.sh slurm/m11_fp32_width_memory.sh slurm/r_level4.sh slurm/r_level2.sh slurm/r_level1.sh slurm/predict_mindboggle.sh slurm/predict_mindboggle_multi.sh slurm/tta_mindboggle.sh slurm/compare_tta.sh slurm/eval_mindboggle.sh slurm/verify_synth.sh slurm/synth_preview.sh slurm/eval_synth.sh slurm/r_cascade.sh slurm/fgi_memory.sh slurm/r_level1_scratch.sh slurm/template_memory.sh slurm/template_eval_arm.sh slurm/template_ncurve_predict.sh slurm/template_ncurve_eval.sh slurm/adni_tau_mni.sh; do
+for s in tests/gpu/run_verify_glacier.sh tests/gpu/run_overfit_glacier.sh slurm/train_debug.sh slurm/m7_three_task.sh slurm/m8_memory.sh slurm/m8_level2_cascade.sh slurm/m9_memory.sh slurm/m9_level1_cascade.sh slurm/m10_batch_memory.sh slurm/m10_batch_memory_capped.sh slurm/m11_random_sources.sh slurm/m11_fp32_width_memory.sh slurm/r_level4.sh slurm/r_level2.sh slurm/r_level1.sh slurm/predict_mindboggle.sh slurm/predict_mindboggle_multi.sh slurm/tta_mindboggle.sh slurm/compare_tta.sh slurm/eval_mindboggle.sh slurm/verify_synth.sh slurm/synth_preview.sh slurm/eval_synth.sh slurm/r_cascade.sh slurm/fgi_memory.sh slurm/r_level1_scratch.sh slurm/template_memory.sh slurm/template_eval_arm.sh slurm/template_ncurve_predict.sh slurm/template_ncurve_eval.sh slurm/adni_tau_mni.sh slurm/multimorph_group.sh slurm/ants_groupwise.sh; do
     bash -n "$s" && echo "bash -n $s OK" || status=1
 done
 # TF-free unit tests (milestone 9: memory model, width presets, step times, SLURM scripts) in the
@@ -57,7 +57,7 @@ import sys, unittest
 names = ["tests.test_memory_model", "tests.test_width_presets", "tests.test_step_times", "tests.test_slurm_scripts",
          "tests.test_sweep_tools", "tests.test_collect_memory_runs", "tests.test_predict_store",
          "tests.test_predict_levels", "tests.test_compare_tta", "tests.test_template_config",
-         "tests.test_template_tools", "tests.test_adni_tau_mni"]
+         "tests.test_template_tools", "tests.test_adni_tau_mni", "tests.test_pet_baselines"]
 result = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.loadTestsFromNames(names))
 assert "tensorflow" not in sys.modules, "tensorflow was imported by the TF-free tests"
 print("TF-free tests OK without TF (%d tests)" % result.testsRun if result.wasSuccessful() else "TF-free tests FAILED")

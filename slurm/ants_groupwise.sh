@@ -32,6 +32,24 @@
 #               results in $OUT/deformable_nolinear
 #   MAX_SUBJECTS, SUBJECTS_FILE, SKIP_TEMPLATE=1 (only redo the conversion), SKIP_SELFTEST=1
 #   ANTSPATH    default /autofs/cluster/pubsw/2/pubsw/Linux2-2.3-x86_64/packages/ANTS/2.4.4/bin
+#   RESUMABLE=1 (default 0) with TYPE=deformable NO_LINEAR=1 only: adds --resume-iterations (one ANTs
+#               call per template iteration, -z <previous template>, marker
+#               $OUT/deformable_nolinear/work/iterations.json). If the job ends (time limit, node
+#               failure), resubmit the IDENTICAL line: it continues after the last finished
+#               iteration and loses at most the running one. Unless SKIP_SELFTEST=1 the job also runs
+#               `--self-test-resume` (continuous -i 2 vs two resumable calls) after the self-test.
+#
+# DO NOT submit without Jay's approval (cluster-access rules).
+#
+# ADNI tau PET template experiment (N 202, MNI-affine inputs; .agents/tasks/pet-template, plan D5):
+# SyN only (NO_LINEAR=1), metric CC (the preset, radius 4) for BOTH the T1 and the PET set: template
+# construction registers PET to a PET template (same modality), and one metric for both keeps the
+# PET-vs-T1 drop attributable to the image content. Estimate: Mindboggle N 101 took 61.9 h on 24 CPUs
+# (5 rounds of 24 registrations per iteration); N 202 needs 9 rounds -> 61.9 h x 9/5 = ~111 h + ~1.5 h
+# conversion. Use --time=168:00:00 --mem=160G and RESUMABLE=1 (resubmit = identical line):
+#   TYPE=deformable NO_LINEAR=1 RESUMABLE=1 LABEL_NAME=synthseg PROCESSED=$PROJ/data/processed/adni_tau_t1_mni \
+#     OUT=$PROJ/baselines/ants/adni_tau_t1_results sbatch --time=168:00:00 --mem=160G slurm/ants_groupwise.sh
+#   (PET: PROCESSED=$PROJ/data/processed/adni_tau_pet_mni OUT=$PROJ/baselines/ants/adni_tau_pet_results)
 #
 # Timing: the log ends with "TIMING ..." (ANTs template construction alone = the number for the
 # paper, its CPU-hours, our conversion) and "JOB TIMING ..." (whole job incl. self-test);
@@ -61,6 +79,8 @@ ARGS=(--type "$TYPE" --processed-dir "$PROCESSED" --out "$OUT" --label-name "${L
 [ -n "${SUBJECTS_FILE:-}" ] && ARGS+=(--subjects-file "$SUBJECTS_FILE")
 [ "${SKIP_TEMPLATE:-0}" = "1" ] && ARGS+=(--skip-template)
 [ "${NO_LINEAR:-0}" = "1" ] && ARGS+=(--no-linear)
+RESUMABLE=${RESUMABLE:-0}
+[ "$RESUMABLE" = "1" ] && ARGS+=(--resume-iterations)
 JOB_START=$(date +%s)
 echo "start $(date '+%F %T')"
 mkdir -p "$OUT"
@@ -75,6 +95,10 @@ run() {
 if [ "${SKIP_SELFTEST:-0}" != "1" ]; then
     echo "== self-test"
     run --self-test --ants-path "$ANTSPATH" || { echo "self-test FAILED"; exit 3; }
+    if [ "$RESUMABLE" = "1" ]; then
+        echo "== self-test resume"
+        run --self-test-resume --ants-path "$ANTSPATH" || { echo "self-test resume FAILED"; exit 3; }
+    fi
 fi
 echo "== run: ${ARGS[*]}"
 run "${ARGS[@]}"
