@@ -458,6 +458,29 @@ class TestTemplateDetail(unittest.TestCase):
             rows = list(csv.DictReader(f))
         self.assertEqual([r["name"] for r in rows], ["mean", "jacw", "learned"])
         self.assertIn("grad_cortex", rows[0])
+        # contrast block (PET template design D11): independent numpy computation
+        cls_ = DET.ASD.coarse(seg)
+        edge = (cls_ > 0) & ~ndimage.binary_erosion(cls_ > 0, iterations=3)
+        Td = T.astype(np.float64)
+        wmc = abs(Td[(cls_ == 1) & ~edge].mean() - Td[(cls_ == 2) & ~edge].mean())
+        p9010 = np.percentile(Td[seg > 0], 90) - np.percentile(Td[seg > 0], 10)
+        rj = s["atlases"]["jacw"]
+        self.assertAlmostEqual(rj["contrast"]["wm_cortex"], wmc, places=6)
+        self.assertAlmostEqual(rj["contrast"]["p90_p10"], p9010, places=6)
+        for kind, c in (("wm_cortex", wmc), ("p90_p10", p9010)):
+            for r in ("all", "cortex"):
+                self.assertAlmostEqual(rj["grad_norm"][kind][r], rj["grad"][r] / c, places=6)
+        cols = list(rows[0].keys())
+        new = ["contrast_wm_cortex", "contrast_p90_p10", "gradn_wmc_all", "gradn_wmc_cortex", "gradn_p9010_all",
+               "gradn_p9010_cortex"]
+        self.assertEqual(cols[-6:], new)
+        self.assertEqual(cols.index("overshoot_frac"), len(cols) - 7)
+        self.assertAlmostEqual(float(rows[1]["gradn_p9010_cortex"]), rj["grad_norm"]["p90_p10"]["cortex"], places=6)
+        # a constant atlas has no contrast -> NaN normalised sharpness
+        con = DET.contrast(np.ones(seg.shape, np.float32), DET.ASD.region_index(cls_), seg)
+        self.assertEqual(con["p90_p10"], 0.0)
+        gn = DET.grad_normalised({"all": 0.1, "cortex": 0.2}, con)
+        self.assertTrue(np.isnan(gn["p90_p10"]["cortex"]) and np.isnan(gn["wm_cortex"]["all"]))
 
     def test_eval_summary_and_errors(self):
         summ = os.path.join(self.tmp, "eval_summary.json")
