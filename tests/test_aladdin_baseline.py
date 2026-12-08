@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 import numpy as np
@@ -21,9 +22,11 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGS = "/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/logs"
 BASH = shutil.which("bash")
 HAS_TORCH = importlib.util.find_spec("torch") is not None
-# (script, partition, GPU job); FEAT-002 appends the Mindboggle inference and evaluation scripts.
+# (script, partition, GPU job)
 SLURM_SCRIPTS = (("aladdin_memory.sh", "rtx8000", True),
-                 ("aladdin_train.sh", "rtx8000", True))
+                 ("aladdin_train.sh", "rtx8000", True),
+                 ("aladdin_mindboggle.sh", "rtx8000", True),
+                 ("aladdin_eval.sh", "basic", False))
 
 
 def _read(path):
@@ -113,6 +116,75 @@ class TestSlurmStatic(unittest.TestCase):
             self.assertEqual(r.returncode, 0, name + ": " + r.stderr)
 
 
+@unittest.skipIf(BASH is None, "bash not available")
+class TestEvalDryRun(unittest.TestCase):
+    """BGR_DRY_RUN=1 PROJ=<tmp> bash slurm/aladdin_eval.sh prints the planned parts, writes nothing."""
+
+    ENV_KEYS = ("NAME", "PRED", "OURS", "DETAIL", "DECOMP", "STATS", "WORKERS", "REPO", "SIF", "PROCESSED",
+                "SLURM_CPUS_PER_TASK")
+
+    def _run(self, proj, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in self.ENV_KEYS}
+        env.update(BGR_DRY_RUN="1", PROJ=proj)
+        env.update(extra)
+        return subprocess.run([BASH, os.path.join(REPO, "slurm", "aladdin_eval.sh")], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, env=env)
+
+    def test_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="aladdin_eval_dry_")
+        try:
+            r = self._run(tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            runs = [ln for ln in r.stdout.splitlines() if ln.startswith("RUN ")]
+            pred = tmp + "/baselines/aladdin/mindboggle_results/aladdin"
+            res = tmp + "/results"
+            ours = "r1_v3_gB_lt_v2_tta_flip8_rc2"
+
+            def one(*parts):
+                hit = [ln for ln in runs if all(p in ln for p in parts)]
+                self.assertEqual(len(hit), 1, "%s in:\n%s" % (parts, "\n".join(runs)))
+                return hit[0]
+
+            one("-m evaluation run", "--method aladdin ", "--atlas %s/atlas.nii.gz" % pred,
+                "--atlas-seg %s/atlas_seg.nii.gz" % pred, "--components xyz --signs +++ --units mm",
+                "--pairs all --forward-metrics", "--workers 8", "--out %s/eval_mindboggle/aladdin" % res)
+            one("-m evaluation run", "--method aladdin_mean", "--atlas %s/atlas_mean.nii.gz" % pred,
+                "--pairs none --forward-metrics", "--out %s/eval_mindboggle/aladdin_mean" % res)
+            one("scripts/template_detail.py", "--atlas learned=%s/atlas.nii.gz" % pred,
+                "--atlas mean=%s/atlas_mean.nii.gz" % pred, "--out %s/template_detail/aladdin/aladdin" % res)
+            one("scripts/atlas_sharpness_decomp.py run", "--name aladdin",
+                "--eval-summary %s/eval_mindboggle/aladdin/summary.json" % res,
+                "--out %s/atlas_sharpness/decomp_aladdin" % res)
+            one("scripts/atlas_sharpness_decomp.py report", "--out %s/atlas_sharpness/decomp_aladdin" % res,
+                "--order %s,r1_v3_gB_tta_flip8_rc2,multimorph_baseline,ants_syn,aladdin" % ours)
+            one("scripts/moved_detail.py", "--method aladdin=%s/{subject_dir}_moved.nii.gz,%s/{subject_dir}_fwd.nii.gz"
+                % (pred, pred), "--method %s=%s/predict_mindboggle/%s/fields/{subject_dir}_moved.nii.gz" % (ours, res, ours))
+            fc = tmp + "/scratch/agent/final_comparison"
+            one("paired_stats.py", "--method %s/eval_mindboggle/%s " % (res, ours),
+                "--refs %s/eval_mindboggle/aladdin " % res, "--out %s/%s_vs_aladdin" % (fc, ours))
+            one("paired_stats.py", "--method %s/eval_mindboggle/%s_mean" % (res, ours),
+                "--refs %s/eval_mindboggle/aladdin_mean" % res, "--out %s/%s_vs_aladdin_mean" % (fc, ours))
+            self.assertEqual(len(runs), 8, "\n".join(runs))
+            for ln in runs:
+                self.assertNotIn("decomp_lt/", ln.split("--out")[-1])
+                self.assertNotIn("template_detail/lt", ln)
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_refuses_shared_folders(self):
+        tmp = tempfile.mkdtemp(prefix="aladdin_eval_dry_")
+        try:
+            for k, v in (("DECOMP", tmp + "/results/atlas_sharpness/decomp_lt"),
+                         ("DECOMP", tmp + "/results/atlas_sharpness/decomp_mindboggle/"),
+                         ("DETAIL", tmp + "/results/template_detail/lt")):
+                r = self._run(tmp, **{k: v})
+                self.assertEqual(r.returncode, 2, "%s=%s: %s" % (k, v, r.stdout + r.stderr))
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
 class TestSelftest(unittest.TestCase):
 
@@ -133,6 +205,9 @@ class TestSelftest(unittest.TestCase):
 
     def test_train(self):
         self._run("train")
+
+    def test_predict(self):
+        self._run("predict")
 
     def test_train_defaults(self):
         from baselines.aladdin import train_aladdin
