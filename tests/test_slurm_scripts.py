@@ -26,6 +26,8 @@ EVAL_SYNTH = os.path.join(REPO, "slurm", "eval_synth.sh")
 TTA_MB = os.path.join(REPO, "slurm", "tta_mindboggle.sh")
 TTA_CMP = os.path.join(REPO, "slurm", "compare_tta.sh")
 PREDICT_MULTI = os.path.join(REPO, "slurm", "predict_mindboggle_multi.sh")
+ANTS_GW = os.path.join(REPO, "slurm", "ants_groupwise.sh")
+MM_GROUP = os.path.join(REPO, "slurm", "multimorph_group.sh")
 # Env of slurm/m11_random_sources.sh removed from the inherited environment (TestM11Sources).
 M11_SOURCE_ENV = ("SOURCES_DIR", "SOURCE_WIDTHS", "SOURCE_L4_ONLY", "SOURCE_N", "SOURCE_TIMEOUT", "BGR_DRY_RUN",
                   "STUB_FAIL_LEVEL",
@@ -48,7 +50,8 @@ RECIPE_ENV = ("GRAD_BALANCE", "BN_RECAL_BATCHES", "BN_RECAL_FREEZE", "SKIP_PROB"
               "G_RAMP", "G_ROT", "G_TRANS", "LR", "WD", "OPTIMIZER", "TASK_RATIO", "MAX_PAIRS", "LOWRES_METHOD",
               "VAL_GROUP_SIZE", "GPU_POLL", "MIN_TASK_STEPS", "PROJECT_STEPS", "PROJECT_VAL_EVERY",
               "DEFORM_WARMUP_STEP", "LEVEL1_INIT", "TRAIN_PARTS", "EVAL_EXTRA", "SKIP_DEFORM", "SKIP_LINEAR",
-              "NAMES", "BASELINES", "ARMS", "SUBSETS", "ROOT", "DETAIL", "DECOMP", "WORKERS")
+              "NAMES", "BASELINES", "ARMS", "SUBSETS", "ROOT", "DETAIL", "DECOMP", "WORKERS",
+              "LABEL_NAME", "SUBJECTS_FILE", "OUT_ROOT", "RESUMABLE")
 
 
 def _read(path):
@@ -327,7 +330,7 @@ class TestStatic(unittest.TestCase):
 
     @unittest.skipIf(BASH is None, "bash not available")
     def test_bash_syntax(self):
-        for path in SCRIPTS + (M10C, M11, PREDICT, EVAL_SYNTH, TTA_MB, TTA_CMP, PREDICT_MULTI):
+        for path in SCRIPTS + (M10C, M11, PREDICT, EVAL_SYNTH, TTA_MB, TTA_CMP, PREDICT_MULTI, ANTS_GW, MM_GROUP):
             r = subprocess.run([BASH, "-n", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                universal_newlines=True)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -471,6 +474,61 @@ class TestStubRuns(unittest.TestCase):
             self.assertIn("--checkpoint /tmp/%s " % name, c)
             self.assertTrue(c.endswith(" --tta flip8 --recenter 2"), c)
         self.assertFalse([c for c in calls3 if "check-streaming" in c], calls3)
+
+    def test_predict_selection_flags(self):
+        """PET template plan D8: LABEL_NAME / SUBJECTS_FILE unset or empty -> today's calls; set ->
+        `--label-name X --subjects-file F` right after --processed-dir on all 6 container calls
+        (3 check-streaming, run, check-convention, evaluation run) and in the printed eval line."""
+        proc = os.path.join(self.tmp, "proc")
+        base = dict(OUT=os.path.join(self.tmp, "out"), EXTRA=None, CHECK_CHUNKS=None, BRANCHES=None,
+                    LEVELS=None, ALLOW_UNTRAINED_SKIP=None, TTA=None, TTA_LEVELS=None, SKIP_CHECKS=None,
+                    RECENTER=None, PROCESSED=proc)
+        r, calls = self.run_script(PREDICT, LABEL_NAME=None, SUBJECTS_FILE=None, **base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(calls), 6, calls)
+        r0, calls0 = self.run_script(PREDICT, LABEL_NAME="", SUBJECTS_FILE="", **base)
+        self.assertEqual(calls0, calls)
+        self.assertEqual(r0.stdout, r.stdout)
+        for c in calls:
+            self.assertNotIn("--label-name", c)
+            self.assertNotIn("--subjects-file", c)
+            self.assertIn(" --processed-dir %s " % proc, c)
+        self.assertRegex(r.stdout, r'CONV="--components xyz --signs \+\+\+ --units mm" sbatch slurm/eval_mindboggle.sh')
+        sel = " --processed-dir %s --label-name synthseg --subjects-file /x/s.txt " % proc
+        r2, calls2 = self.run_script(PREDICT, LABEL_NAME="synthseg", SUBJECTS_FILE="/x/s.txt", **base)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(len(calls2), 6, calls2)
+        for c in calls2:
+            self.assertEqual(c.count(sel), 1, c)
+        self.assertEqual([c.replace(sel, " --processed-dir %s " % proc) for c in calls2], calls)
+        self.assertIn(" PROCESSED=%s SUBJECTS_FILE=/x/s.txt EXTRA='--label-name synthseg' sbatch "
+                      "slurm/eval_mindboggle.sh" % proc, r2.stdout)
+        r3, calls3 = self.run_script(PREDICT, LABEL_NAME="synthseg", SUBJECTS_FILE=None, **base)
+        for c in calls3:
+            self.assertIn(" --processed-dir %s --label-name synthseg " % proc, c)
+            self.assertNotIn("--subjects-file", c)
+
+    def test_predict_multi_out_root(self):
+        """PET template plan D8: OUT_ROOT unset -> $PROJ/results/predict_mindboggle/<NAME>; set -> under it."""
+        base = dict(REPO=REPO, RUNS="a:/tmp/a b:/tmp/b", SKIP_CHECKS="1", EXTRA=None, CHECK_CHUNKS=None,
+                    BRANCHES=None, LEVELS=None, ALLOW_UNTRAINED_SKIP=None, TTA=None, TTA_LEVELS=None,
+                    RECENTER=None, OUT=None)
+        default_root = "/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/results/predict_mindboggle"
+        r, calls = self.run_script(PREDICT_MULTI, OUT_ROOT=None, **base)   # PROJ is fixed in the multi script
+        self.assertEqual(r.returncode, 0, r.stderr)
+        runs = [c for c in calls if " predict.py run " in c]
+        self.assertEqual(len(runs), 2, calls)
+        for c, n in zip(runs, ("a", "b")):
+            self.assertIn(" --out %s/%s/fields " % (default_root, n), c)
+        root = os.path.join(self.tmp, "pet_root")
+        r2, calls2 = self.run_script(PREDICT_MULTI, OUT_ROOT=root, **base)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        runs2 = [c for c in calls2 if " predict.py run " in c]
+        self.assertEqual(len(runs2), 2, calls2)
+        for c, n in zip(runs2, ("a", "b")):
+            self.assertIn(" --out %s " % os.path.join(root, n, "fields"), c)
+        self.assertTrue(os.path.isdir(os.path.join(root, "a")))
+        self.assertEqual([c.replace(root, default_root) for c in calls2], calls)
 
     def test_train_requires_n(self):
         r, calls = self.run_script(TRAIN, **self.train_env(N=None))
