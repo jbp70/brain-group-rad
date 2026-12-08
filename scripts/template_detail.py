@@ -22,9 +22,17 @@ its 'atlas_seg' entry. Per atlas T:
 * with --stats (a predict.py template_stats.npz in T's space): the fraction of atlas-mask voxels
   (support >= 0.5) with T outside [M - 2.5 SD, M + 2.5 SD] (overshoot_frac), the number of
   negative voxels of T, and once per call Delta RMS / RMS relative to s / max |Delta| from the
-  atlas_delta.nii.gz next to the stats file (if present).
+  atlas_delta.nii.gz next to the stats file (if present);
+* contrast (rec['contrast']): wm_cortex = |mean T over the wm region - mean T over the cortex
+  region| (the coarse regions above, edge3 excluded; atlas-sharpness notes section 8) and
+  p90_p10 = 90th - 10th percentile of T inside S > 0; contrast-normalised sharpness
+  rec['grad_norm'][<contrast>] = {all, cortex: mean |grad T| of the region / contrast} (NaN when
+  the contrast is <= 0). p90_p10 is the modality-agnostic contrast used for PET (tau PET
+  cortex-WM contrast is small and pathology dependent); wm_cortex is reported alongside.
 
-Outputs in O: summary.json and table.csv (one row per atlas). Exit 1 with the path when a file is
+Outputs in O: summary.json and table.csv (one row per atlas; the contrast columns
+contrast_wm_cortex, contrast_p90_p10, gradn_wmc_all, gradn_wmc_cortex, gradn_p9010_all,
+gradn_p9010_cortex come after the earlier columns). Exit 1 with the path when a file is
 missing, 2 for a bad argument (NAME=PATH syntax, shape mismatch). Python 3.8, numpy / scipy /
 nibabel; the region and spectrum helpers are loaded from the two scripts with importlib.
 """
@@ -77,6 +85,25 @@ def csf_fraction(img, lab):
     cm = MD.cortex_mask(np.asarray(lab).astype(np.int32), CSF_DILATE) & (img > 0)
     n = int(cm.sum())
     return float(np.sum(cm & (img < CSF_THR)) / n) if n else float("nan")
+
+
+def contrast(T, regions, seg):
+    """{wm_cortex, p90_p10} of atlas T (module docstring); NaN for an empty region."""
+    flat = np.asarray(T, np.float64).ravel()
+    wm, cx = regions["wm"], regions["cortex"]
+    wmc = float(abs(flat[wm].mean() - flat[cx].mean())) if wm.size and cx.size else float("nan")
+    v = np.asarray(T, np.float64)[np.asarray(seg) > 0]
+    p = float(np.percentile(v, 90) - np.percentile(v, 10)) if v.size else float("nan")
+    return {"wm_cortex": wmc, "p90_p10": p}
+
+
+def grad_normalised(grad, con):
+    """{contrast: {all, cortex: grad / contrast}}; NaN when the contrast is <= 0 or not finite."""
+    out = {}
+    for k, c in con.items():
+        ok = np.isfinite(c) and c > 0
+        out[k] = {r: (grad[r] / c if ok else float("nan")) for r in ("all", "cortex")}
+    return out
 
 
 def band_key(b):
@@ -172,17 +199,26 @@ def run(a):
             lo, hi = stats["M"] - OVERSHOOT_SD * stats["SD"], stats["M"] + OVERSHOOT_SD * stats["SD"]
             out = (T < lo) | (T > hi)
             rec["overshoot_frac"] = float(np.mean(out[m])) if m.any() else float("nan")
+        con = contrast(T, regions, seg)
+        gn = grad_normalised(grad, con)
+        rec["contrast"] = con
+        rec["grad_norm"] = gn
         res["atlases"][name] = rec
         row = {"name": name}
         row.update({"grad_%s" % r: v for r, v in grad.items()})
         row.update({"band_%s" % k: v for k, v in band.items()})
         row.update(csf_frac=csf, csf_frac_ratio=rec["csf_frac_ratio_vs_native"],
                    negative_voxels=rec["negative_voxels"], overshoot_frac=rec.get("overshoot_frac", ""))
+        row.update(contrast_wm_cortex=con["wm_cortex"], contrast_p90_p10=con["p90_p10"],
+                   gradn_wmc_all=gn["wm_cortex"]["all"], gradn_wmc_cortex=gn["wm_cortex"]["cortex"],
+                   gradn_p9010_all=gn["p90_p10"]["all"], gradn_p9010_cortex=gn["p90_p10"]["cortex"])
         rows.append(row)
         print("%-28s cortex |grad| %.4f  band %s  csf %.3f (x%.2f native)%s" % (
             name, grad.get("cortex", float("nan")), " ".join("%s %.3f" % kv for kv in band.items()), csf,
             rec["csf_frac_ratio_vs_native"],
             "  overshoot %.4f" % rec["overshoot_frac"] if "overshoot_frac" in rec else ""), flush=True)
+        print("%-28s contrast wm-cortex %.4f p90-p10 %.4f  cortex |grad| / contrast %.4f / %.4f" % (
+            "", con["wm_cortex"], con["p90_p10"], gn["wm_cortex"]["cortex"], gn["p90_p10"]["cortex"]), flush=True)
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "summary.json"), "w") as f:
         json.dump(res, f, indent=1)

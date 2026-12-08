@@ -19,6 +19,10 @@ Sharpness annotation (--metric):
   grad   mean gradient magnitude of the atlas image in a common brain mask (higher = sharper)
   lncc   template LNCC (mean over subjects); from summary.json
   none
+Extra columns: --column KEY=TITLE[=EVALDIR] (repeatable; EVALDIR defaults to KEY) adds a method
+<src>/KEY/atlas.nii.gz with panel title TITLE to the method table, usable in --methods (KEY must
+not repeat or collide with a built-in key; used by scripts/pet_template_eval.py figure). Titles
+are bold for keys starting with 'ours' or containing '_ours' (e.g. pet_ours_synthv2_learned).
 Python 3.8 compatible (numpy, scipy, nibabel, matplotlib).
 """
 import argparse
@@ -43,6 +47,32 @@ EXTRA_METHODS = [
     ("ours_v2", "Ours V2 + learned", "r1_v3_gB_lt_v2_tta_flip8_rc2"),
 ]
 DEFAULT_ZOOMS = ["axial:28,73,-12,24", "axial:-35,15,-30,10", "coronal:-62,-12,-32,8"]
+COLUMN_KEY_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def parse_columns(items):
+    """--column KEY=TITLE[=EVALDIR] values -> [(key, title, evaldir)]; ValueError for a bad item,
+    a repeated key or a key of METHODS / EXTRA_METHODS."""
+    known = set(m[0] for m in METHODS + EXTRA_METHODS)
+    out, seen = [], set()
+    for it in items or []:
+        parts = it.split("=", 2)
+        if len(parts) < 2 or not parts[0] or not parts[1] or (len(parts) == 3 and not parts[2]):
+            raise ValueError("--column needs KEY=TITLE[=EVALDIR], got %r" % it)
+        key = parts[0]
+        if not set(key) <= COLUMN_KEY_CHARS:
+            raise ValueError("--column key %r: letters, digits, . _ - only" % key)
+        if key in known:
+            raise ValueError("--column key %r collides with a built-in method" % key)
+        if key in seen:
+            raise ValueError("--column key %r given twice" % key)
+        seen.add(key)
+        out.append((key, parts[1], parts[2] if len(parts) == 3 else key))
+    return out
+
+
+def is_bold(key):
+    return key.startswith("ours") or "_ours" in key
 ZOOM_COLORS = ["#00c8ff", "#ff9a00", "#ff3cc8", "#7CFC00"]
 
 
@@ -161,12 +191,14 @@ def crop_index(coord, lo, hi):
     return i0, i1
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", required=True)
     ap.add_argument("--inputs", default=None, help="processed inputs for the affine mean (default <src>/inputs)")
     ap.add_argument("--summaries", default=None, help="eval_mindboggle root with <eval dir>/summary.json")
     ap.add_argument("--methods", default=",".join(m[0] for m in METHODS))
+    ap.add_argument("--column", action="append", default=[], metavar="KEY=TITLE[=EVALDIR]",
+                    help="extra method column <src>/KEY/atlas.nii.gz (repeatable; EVALDIR default KEY)")
     ap.add_argument("--ours-eval", default=None, help="override the evaluation dir of 'ours'")
     ap.add_argument("--z-mm", type=float, default=10.0, help="axial slice (world mm)")
     ap.add_argument("--y-mm", type=float, default=-20.0, help="coronal slice (world mm)")
@@ -195,7 +227,11 @@ def main():
     ap.add_argument("--upsample-order", type=int, default=3, help="spline order (1 linear, 3 cubic)")
     ap.add_argument("--dpi", type=int, default=600)
     ap.add_argument("--out", required=True, help=".png; a .pdf is written next to it too")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
+    try:
+        columns = parse_columns(a.column)
+    except ValueError as e:
+        raise SystemExit(str(e))
 
     import matplotlib
     matplotlib.use("Agg")
@@ -203,7 +239,7 @@ def main():
     from matplotlib import gridspec, patches
     plt.rcParams["font.family"] = a.font
 
-    table = {m[0]: m for m in METHODS + EXTRA_METHODS}
+    table = {m[0]: m for m in METHODS + EXTRA_METHODS + columns}
     keys = [k.strip() for k in a.methods.split(",") if k.strip()]
     for k in keys:
         if k not in table:
@@ -332,7 +368,7 @@ def main():
                     sp.set_linewidth(a.box_lw * 1.5)
             if ri == 0:
                 ax.set_title(table[k][1], fontsize=fs + 1, pad=2,
-                             fontweight="bold" if k.startswith("ours") else "normal")
+                             fontweight="bold" if is_bold(k) else "normal")
             if ci == 0:
                 if a.row_names:
                     names = a.row_names.split("|")
