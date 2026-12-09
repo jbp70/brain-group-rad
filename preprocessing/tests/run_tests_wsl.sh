@@ -2,7 +2,7 @@
 # Run the preprocessing test suite inside a local WSL conda env.
 #
 # Usage (from Windows PowerShell):
-#   wsl -d Ubuntu bash /mnt/d/Research/Brain_Registration_Projects/brain-group-rad/preprocessing/tests/run_tests_wsl.sh [env] [pytest args]
+#   wsl -d Ubuntu bash /mnt/e/Research/Brain_Registration_Projects/brain-group-rad/preprocessing/tests/run_tests_wsl.sh [env] [pytest args]
 #
 # env (optional first argument):
 #   bgr_preproc38  (default) Python 3.8 + the versions inside the cluster container

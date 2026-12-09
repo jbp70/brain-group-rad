@@ -2,7 +2,7 @@
 # Local checks of the Aladdin baseline in WSL (three conda envs).
 #
 # Usage (from Windows PowerShell):
-#   wsl -d Ubuntu env ALADDIN_DIR=/mnt/d/.../Aladdin bash /mnt/d/.../baselines/aladdin/run_selftest_wsl.sh
+#   wsl -d Ubuntu env ALADDIN_DIR=/mnt/e/.../Aladdin bash /mnt/e/.../baselines/aladdin/run_selftest_wsl.sh
 # ALADDIN_DIR (optional) = clone of https://github.com/uncbiag/Aladdin at 19eed35 (enables the
 # upstream-equivalence group of the self-test).
 #

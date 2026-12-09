@@ -2,7 +2,7 @@
 # Run a script from this folder inside the local WSL `tf_gpu` conda env.
 #
 # Usage (from Windows PowerShell):
-#   wsl -d Ubuntu bash /mnt/d/Research/Brain_Registration_Projects/brain-group-rad/scripts/run_in_tf_env.sh [script.py]
+#   wsl -d Ubuntu bash /mnt/e/Research/Brain_Registration_Projects/brain-group-rad/scripts/run_in_tf_env.sh [script.py]
 #
 # Defaults to check_tf_group_centering.py. Calling through this file avoids
 # PowerShell -> WSL -> bash quoting problems.

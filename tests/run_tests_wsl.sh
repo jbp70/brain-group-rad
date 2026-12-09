@@ -2,7 +2,7 @@
 # Run the unit tests locally in WSL.
 #
 # Usage (from Windows PowerShell):
-#   wsl -d Ubuntu bash /mnt/d/Research/Brain_Registration_Projects/brain-group-rad/tests/run_tests_wsl.sh
+#   wsl -d Ubuntu bash /mnt/e/Research/Brain_Registration_Projects/brain-group-rad/tests/run_tests_wsl.sh
 #
 # 1. Python 3.8 syntax check of models/, data_loading/, runtime/, main.py, tests/ and tests/gpu/
 #    plus the TF-free numpy references, in the bgr_preproc38 env (Python 3.8, numpy 1.21.1,
