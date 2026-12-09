@@ -325,6 +325,13 @@ class TestSubset(unittest.TestCase):
             rc, _, _ = quiet(PTE.main, ["subset", "--proj", tmp, "--spec", sp, "--n", "3", "--name", "n3"])
             self.assertEqual(rc, 0)
             self.assertEqual(_read(os.path.join(tmp, "subset_n3.txt")).split(), want)
+            # no processed data yet (local dry run): a MISSING line and exit 1, no traceback
+            empty = os.path.join(tmp, "empty")
+            os.makedirs(empty)
+            rc, _, err = quiet(PTE.main, ["subset", "--proj", empty, "--spec", sp, "--n", "3", "--dry-run"])
+            self.assertEqual(rc, 1)
+            self.assertIn("MISSING subset: need at least 2 subjects", err)
+            self.assertNotIn("Traceback", err)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
