@@ -481,7 +481,12 @@ def cmd_subset(spec, a):
     out = a.out or spec["subsets"].get(name) or os.path.join(spec["roots"]["out"], "subset_%s.txt" % name)
     ids = None
     for mod in spec["modalities"]:
-        s = set(x["subject"] for x in EV.find_subjects(spec["processed"][mod], spec["label_name"]))
+        try:
+            subs = EV.find_subjects(spec["processed"][mod], spec["label_name"])
+        except (OSError, ValueError) as e:      # no processed data yet (e.g. a local dry run)
+            print("MISSING subset: %s" % e, file=sys.stderr)
+            return 1
+        s = set(x["subject"] for x in subs)
         ids = s if ids is None else ids & s
     ids = sorted(ids)
     if a.n > len(ids):
