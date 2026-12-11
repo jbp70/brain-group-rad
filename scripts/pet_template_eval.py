@@ -41,6 +41,8 @@ Stages (python scripts/pet_template_eval.py <stage> --proj P [--spec JSON] ...):
   figure       stages <out>/fig_src/<modality>/ (inputs/<pid>.nii.gz -> processed images, one
                <key>/atlas.nii.gz symlink per column) and runs scripts/figure_atlas.py with
                --column per key, --metric grad -> results/pet_template/fig_<modality>_atlas.png
+               (+ fig_<modality>_atlas.caption.txt: the panel numbers are RAW |grad|, which
+               scales with contrast; the primary PET sharpness is the normalised table column)
 
 Finished parts are skipped (their summary.json exists); --dry-run prints 'RUN <part>: python ...'
 lines (eval also prints 'GATE <mod>_<m>: ...' for the convention gates) and runs nothing. Exit
@@ -817,6 +819,11 @@ def _fmt(v):
     return "%.4g" % v
 
 
+PET_MASK_NOTE = ("the PET images are intensity-normalised inside the T1 SynthSeg brain mask and set to 0 "
+                 "outside it (scripts/adni_tau_mni.py, design.md 3.3), so every PET method sees the T1 brain "
+                 "outline; part of the boundary alignment in the PET runs therefore comes from T1 anatomy.")
+
+
 def cmd_table(spec, a):
     out = a.out or spec["roots"]["out"]
     blocks = build_table(spec)
@@ -833,14 +840,16 @@ def cmd_table(spec, a):
                                      "mean |u^T1|); tdice_drop_* = per-subject paired PET - T1 template Dice "
                                      "(mean, SD, Wilcoxon p, n)",
                              "rows": "method = primary atlas; method/<tpl> = template-only evaluation of that "
-                                     "template (same fields)"}}, f, indent=1)
+                                     "template (same fields)",
+                             "pet_mask": PET_MASK_NOTE}}, f, indent=1)
     with open(os.path.join(out, "table.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["block", "row"] + cols + DROP_COLS)
         for b, rows in blocks.items():
             for label, v in rows.items():
                 w.writerow([b, label] + [_fmt(v.get(c)) for c in cols + DROP_COLS])
-    lines = ["# PET vs T1 population templates (ADNI tau, scripts/pet_template_eval.py table)", ""]
+    lines = ["# PET vs T1 population templates (ADNI tau, scripts/pet_template_eval.py table)", "",
+             "Methods note (PET - T1 drop): " + PET_MASK_NOTE, ""]
     for b, rows in blocks.items():
         cc = cols + (DROP_COLS if b == "drop" else [])
         lines += ["## %s" % ("PET - T1" if b == "drop" else titles.get(b, b)), "",
@@ -877,6 +886,11 @@ def figure_columns(spec, mod):
         title = "%s %s%s" % (titles.get(m_mod, m_mod), m.get("title", name), " " + TPL_TITLES.get(tpl, tpl) if tpl else "")
         out.append({"key": key, "title": title, "atlas": a_, "seg": s_})
     return out
+
+
+FIG_CAPTION_NOTE = ("Panel numbers are the RAW mean |grad| of each atlas in a common brain mask (figure_atlas.py "
+                    "--metric grad); raw |grad| scales with image contrast. The primary PET sharpness is the "
+                    "p90-p10-normalised cortex |grad| in table.md (column sharp_cortex_norm_p9010).")
 
 
 def _link(target, link):
@@ -930,6 +944,9 @@ def cmd_figure(spec, a):
     if a.stage_only:
         return 0
     os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "fig_%s_atlas.caption.txt" % mod), "w") as f:
+        f.write(FIG_CAPTION_NOTE + "\n")
+    print("caption note: %s" % FIG_CAPTION_NOTE)
     print("=== figure: %s" % _q(argv), flush=True)
     return subprocess.call(argv)
 

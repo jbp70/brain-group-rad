@@ -587,7 +587,9 @@ def self_test_resume(ants, keep=False):
     """--resume-iterations on synthetic data (3 subjects, deformable --no-linear, 2 iterations):
     run A = one continuous -i 2 call, run B = the resumable path in two calls (iterations 1, then
     iterations 2 = a simulated restart). B's second call must run only iteration 2, B's template
-    must match A's (NCC > 0.99) and B's conversion must pass its checks."""
+    must match A's (NCC > 0.99), B must differ from its iteration-1 template and be closer to A
+    than that template is (control against ANTs ignoring -z), and B's conversion must pass its
+    checks."""
     rng = np.random.RandomState(1)
     ok = True
 
@@ -629,6 +631,17 @@ def self_test_resume(ants, keep=False):
     m = (ta != 0) | (tb != 0)
     ncc = float(np.corrcoef(ta[m], tb[m])[0, 1])
     check("template NCC(continuous, resumable)", ncc > 0.99, round(ncc, 5))
+    # control: if ANTs ignored -z, call 2 would restart from the plain average and B would equal a
+    # 1-iteration template; require that B moved away from iter_1 and ended closer to A than iter_1
+    t1 = np.asarray(nib.load(it1).dataobj, np.float64)
+    m1m = m | (t1 != 0)
+    ncc1 = float(np.corrcoef(ta[m1m], t1[m1m])[0, 1])
+    ncc_b = float(np.corrcoef(ta[m1m], tb[m1m])[0, 1])
+    rel = float(np.abs(tb[m1m] - t1[m1m]).mean() / max(np.abs(tb[m1m]).mean(), 1e-12))
+    check("control: NCC(resumable, continuous) > NCC(iter_1, continuous)", ncc_b > ncc1,
+          "%.5f vs %.5f" % (ncc_b, ncc1))
+    check("control: resumable template moved from iter_1 (mean |B - iter_1| / mean |B| > 1e-3)",
+          rel > 1e-3, "%.2e" % rel)
     c = convert(ants, subs, wb, db, "deformable")
     check("resumable: conversion checks pass", c["pass"], c["min_ncc_vs_ants_warped"])
     log("self-test files: %s" % tmp)
