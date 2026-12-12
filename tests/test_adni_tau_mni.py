@@ -526,7 +526,7 @@ class TestPet(_PetFixture):
         self.pet()
         self.neutral_new_qc(self.PIDS[0])
         self.neutral_new_qc(self.PIDS[1], rotation_deg=25.0, ants_e2e_ncc=0.5, residual_mean_mm=3.5,
-                            residual_cr_mean_mm=4.0, mask_dice=0.87, mask_inferior_shortfall_mm=25.0)
+                            residual_cr_mean_mm=4.0, mask_dice=0.82, mask_inferior_shortfall_mm=25.0)
         rc, out, _ = self.qc("--no-png")
         self.assertEqual(rc, 0)
         s = _json(os.path.join(self.out, "_qc", "summary.json"))
@@ -554,7 +554,8 @@ class TestPet(_PetFixture):
         rows = [{"patient": "p%d" % i, "qc_version": M.QC_VERSION, "frac_inside": 0.9 + 0.001 * i,
                  "rotation_deg": 1.0, "translation_mm": 1.0, "fov_lost_frac": 0.0, "ants_e2e_ncc": 0.9995,
                  "residual_mean_mm": 0.5, "image_recompute_max_abs": None, "mat_check_ncc": 0.99} for i in range(16)]
-        rows[0]["frac_inside"] = 0.5
+        rows[0]["frac_inside"] = float("nan")                              # broken output: still flagged
+        rows[9]["frac_inside"] = 0.5                                        # low but finite: informational
         rows[1]["translation_mm"] = 16.0
         rows[2]["fov_lost_frac"] = 0.02
         rows[3]["mat_check_ncc"] = 0.9
@@ -568,8 +569,9 @@ class TestPet(_PetFixture):
         rows[12]["qc_version"] = 2                                          # old qc.json: rerun --check-only
         rows[12]["ants_vs_ours_ncc"] = 0.2
         rows[13].update(ants_e2e_ncc=None, residual_mean_mm=None)          # --no-ants-check
-        rows[14].update(residual_cr_mean_mm=3.2, mask_dice=0.929)
-        rows[15].update(residual_cr_mean_mm=3.0, mask_dice=0.93, mask_inferior_shortfall_mm=20.0)
+        rows[14].update(residual_cr_mean_mm=3.2, mask_dice=0.849)
+        rows[15].update(residual_cr_mean_mm=3.0, mask_dice=0.85, mask_inferior_shortfall_mm=20.0)
+        rows[11]["mask_dice"] = 0.92                                        # flagged before the v2 recalibration
         rows[4].update(mask_inferior_shortfall_mm=20.5)
         M.qc_flags(rows)
         self.assertEqual([r["flags"] for r in rows],

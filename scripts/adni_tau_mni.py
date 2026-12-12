@@ -73,8 +73,10 @@ QC (qc.json, QC_VERSION 3; recipe_version = the recipe of the R being checked):
                     FLAG_RESIDUAL_CR_MM (3 mm).
   mask_dice, mask_inferior_shortfall_mm
                     PET SynthStrip mask (PETproc > 0) after R vs the T1 SynthSeg mask. Flags below FLAG_MASK_DICE
-                    (0.93) / above FLAG_MASK_SHORTFALL_MM (20 mm). Recipe 2 does not use the PET mask, so a flag marks
+                    (0.85) / above FLAG_MASK_SHORTFALL_MM (20 mm). Recipe 2 does not use the PET mask, so a flag marks
                     a bad PET mask (check the PNG), not necessarily a bad R.
+  frac_inside       fraction of PET signal inside the dilated brain mask: informational only (it measures
+                    extracerebral / off-target signal, not alignment), flagged only when missing or not finite.
   reference_*       with --reference-dir: change of R vs the reference R (mean / max over the brain) and the CR
                     residual of the reference R (same measure, same PET): no flag, listed in the qc summary.
   rotation_deg      rotation angle of R: informational only (native PET vs T1 head orientation differs up to
@@ -155,13 +157,17 @@ CR_BOUND_MM = 15.0
 FLAG_E2E_NCC = 0.999             # identical inputs on both sides: only float32 rounding differs
 FLAG_RESIDUAL_MM = 3.0           # ANTs residual (eroded fixed mask), mean displacement over the brain
 FLAG_RESIDUAL_CR_MM = 3.0        # correlation-ratio residual, mean displacement over the brain
-FLAG_MASK_DICE = 0.93            # PET SynthStrip mask vs T1 SynthSeg mask after R
+FLAG_MASK_DICE = 0.85            # PET SynthStrip mask vs T1 SynthSeg mask after R. v2 data (202): median 0.958,
+                                 # p5 0.930; 0.93 flagged 12 well-aligned patients (CR residual <= 2.5 mm). Only
+                                 # the truncated 023_S_6399 mask (0.818) is far below the rest (next 0.886).
 FLAG_MASK_SHORTFALL_MM = 20.0    # inferior end of the PET mask above the T1 mask's
 WORSE_TOL_MM = 0.5               # qc summary: CR residual worse than the reference dataset's by more than this
 FLAG_IMAGE_RECOMPUTE = 1e-5      # check-only: max |recomputed - stored image| (images in [0, 1])
 FLAG_TRANS_MM = 15.0
 FLAG_FOV_LOST = 0.01
-FLAG_MAD_K = 4.0
+# frac_inside is informational (no median - 4 MAD flag since the v2 recalibration): on v2 its 2 flags (016_S_4951
+# 0.796, 027_S_5093 0.800) were well aligned (CR residual 0.70 / 0.90 mm), and on the recipe-1 data the 12 mm
+# misregistered 023_S_6399 had an ordinary 0.855. It still orders the PNG selection.
 
 
 def _now() -> str:
@@ -1232,7 +1238,6 @@ def qc_flags(rows: List[Dict[str, object]]) -> Dict[str, object]:
                    and np.isfinite(float(r["frac_inside"]))], float)
     med = float(np.median(fi)) if fi.size else float("nan")
     mad = float(np.median(np.abs(fi - med))) if fi.size else float("nan")
-    lo = med - FLAG_MAD_K * mad
 
     def val(r, k):
         v = r.get(k)
@@ -1261,7 +1266,7 @@ def qc_flags(rows: List[Dict[str, object]]) -> Dict[str, object]:
         if v is not None and not v <= FLAG_IMAGE_RECOMPUTE:
             f.append("image_recompute")
         v = val(r, "frac_inside")
-        if v is None or not np.isfinite(v) or (np.isfinite(lo) and v < lo):
+        if v is None or not np.isfinite(v):                  # informational; only a broken output is flagged
             f.append("frac_inside")
         if (val(r, "translation_mm") or 0.0) > FLAG_TRANS_MM:
             f.append("translation_mm")
@@ -1275,7 +1280,8 @@ def qc_flags(rows: List[Dict[str, object]]) -> Dict[str, object]:
             "residual_cr_mean_mm_max": FLAG_RESIDUAL_CR_MM, "mask_dice_min": FLAG_MASK_DICE,
             "mask_inferior_shortfall_mm_max": FLAG_MASK_SHORTFALL_MM,
             "image_recompute_max_abs_max": FLAG_IMAGE_RECOMPUTE, "frac_inside_median": med, "frac_inside_mad": mad,
-            "frac_inside_min": lo, "rotation_deg": "informational (no flag)", "translation_mm_max": FLAG_TRANS_MM,
+            "frac_inside": "informational (flag only if missing / not finite)",
+            "rotation_deg": "informational (no flag)", "translation_mm_max": FLAG_TRANS_MM,
             "fov_lost_frac_max": FLAG_FOV_LOST, "mat_check_ncc_min": MAT_CHECK_MIN}
 
 
