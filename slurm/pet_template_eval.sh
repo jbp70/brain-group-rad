@@ -14,7 +14,8 @@
 # evaluation of every method x modality with scripts/pet_template_eval.py (tf10_nv.sif, numpy /
 # scipy / nibabel; template_loo imports TensorFlow on the CPU only for a learned head). One STAGE
 # per job (see the script's docstring for metrics and layout):
-#   subset       seeded N 101 patient list (before the MultiMorph / N 101 runs; seconds)
+#   subset       seeded N 101 patient list (only for spec methods with a subset; the default spec
+#                has none: all methods incl. MultiMorph run at N 202; seconds)
 #   parts        list every part with its argv (nothing runs)
 #   eval         python -m evaluation run per part (synthseg all pairs + --forward-metrics,
 #                template-only parts of the non-primary templates, train18 on 4040 seeded pairs),
@@ -44,7 +45,7 @@
 # Suggested grouping (one job each, 24 h limit; chain with --dependency=afterany when they share
 # parts): eval ONLY='t1_*' and ONLY='pet_*' (each ~20-24 h with ANTs / BrainMorph / ours; split
 # further, e.g. ONLY='t1_ants* t1_brainmorph*', when a run is late), consistency ONLY='ants
-# brainmorph' / ONLY='ours_*' / ONLY='multimorph_n101' (N 101 ~1 h), then loo, detail (after eval:
+# brainmorph multimorph' / ONLY='ours_*', then loo, detail (after eval:
 # the baselines' detail reads their eval summary), table and figure (minutes, --time=01:00:00).
 #   STAGE=subset sbatch --time=00:20:00 --mem=16G slurm/pet_template_eval.sh
 #   REPO=$C STAGE=eval ONLY='t1_*' sbatch slurm/pet_template_eval.sh

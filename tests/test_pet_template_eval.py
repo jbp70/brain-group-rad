@@ -182,19 +182,33 @@ class TestSpec(unittest.TestCase):
         spec = PTE.load_spec("/tmp/x")
         parts = PTE.eval_parts(spec, 12)
         names = [p["name"] for p in parts]
-        self.assertEqual(len(names), 46)
-        self.assertEqual(len(set(names)), 46)
+        self.assertEqual(len(names), 34)
+        self.assertEqual(len(set(names)), 34)
         for n in ("t1_identity", "pet_identity_t18", "t1_ants", "pet_brainmorph_t18", "t1_ours_synth",
                   "t1_ours_synth_mean", "pet_ours_synthv2_jacw", "pet_ours_synthv2_mean", "t1_ours_ltv2_t18",
-                  "pet_multimorph_n101", "pet_ours_synthv2_n101_jacw", "t1_identity_n101_t18"):
+                  "pet_multimorph", "t1_multimorph_t18"):
             self.assertIn(n, names)
-        for n in ("pet_ours_ltv2", "t1_ours_synth_jacw", "t1_ours_synthv2_learned"):
+        for n in ("pet_ours_ltv2", "t1_ours_synth_jacw", "t1_ours_synthv2_learned", "pet_multimorph_n101",
+                  "pet_ours_synthv2_n101", "t1_identity_n101"):
             self.assertNotIn(n, names)
         by = {p["name"]: p for p in parts}
         a = by["pet_ours_synthv2"]["argv"]
-        F_ = "/tmp/x/results/predict_adni_tau/pet_synthv2_tta_flip8_rc2/fields"
-        self.assertEqual(a[:5], ["run", "--processed-dir", "/tmp/x/data/processed/adni_tau_pet_mni", "--label-name",
+        F_ = "/tmp/x/results/predict_adni_tau/pet_v2_synthv2_tta_flip8_rc2/fields"
+        self.assertEqual(a[:5], ["run", "--processed-dir", "/tmp/x/data/processed/adni_tau_pet_mni_v2", "--label-name",
                                  "synthseg"])
+        t1v2 = by["t1_ours_synthv2"]["argv"]
+        self.assertEqual(t1v2[t1v2.index("--fwd") + 1],
+                         "/tmp/x/results/predict_adni_tau/t1_synthv2_tta_flip8_rc2/fields/{subject_dir}_fwd.nii.gz")
+        t1p = by["t1_ants"]["argv"]
+        self.assertEqual(t1p[t1p.index("--processed-dir") + 1], "/tmp/x/data/processed/adni_tau_t1_mni")
+        for name, F2 in (("pet_ants", "/tmp/x/baselines/ants/adni_tau_pet_v2_results/deformable_nolinear"),
+                         ("pet_brainmorph", "/tmp/x/baselines/brainmorph/adni_tau_pet_v2_results/tps_0"),
+                         ("pet_multimorph", "/tmp/x/baselines/multimorph/adni_tau_pet_v2_results"),
+                         ("t1_multimorph", "/tmp/x/baselines/multimorph/adni_tau_t1_results"),
+                         ("pet_ours_synth", "/tmp/x/results/predict_adni_tau/pet_v2_synth_tta_flip8_rc2/fields")):
+            av = by[name]["argv"]
+            self.assertEqual(av[av.index("--fwd") + 1], F2 + "/{subject_dir}_fwd.nii.gz", name)
+            self.assertNotIn("--subjects-file", av)
         for flag, val in (("--atlas", F_ + "/atlas.nii.gz"), ("--atlas-seg", F_ + "/atlas_seg.nii.gz"),
                           ("--pairs", "all"), ("--fwd", F_ + "/{subject_dir}_fwd.nii.gz"), ("--components", "xyz"),
                           ("--signs", "+++"), ("--units", "mm"), ("--workers", "12"),
@@ -213,10 +227,6 @@ class TestSpec(unittest.TestCase):
         self.assertEqual(tp[tp.index("--atlas") + 1], F_ + "/atlas_mean.nii.gz")
         self.assertEqual(tp[tp.index("--atlas-seg") + 1], F_ + "/atlas_seg_vote.nii.gz")
         self.assertEqual(tp[tp.index("--pairs") + 1], "none")
-        sub = by["t1_multimorph_n101"]["argv"]
-        self.assertEqual(sub[sub.index("--subjects-file") + 1], "/tmp/x/results/pet_template/subset_n101.txt")
-        self.assertEqual(sub[sub.index("--fwd") + 1],
-                         "/tmp/x/baselines/multimorph/adni_tau_t1_n101_results/{subject_dir}_fwd.nii.gz")
         ident = by["t1_identity"]["argv"]
         self.assertIn("--identity", ident)
         self.assertNotIn("--fwd", ident)
@@ -231,10 +241,12 @@ class TestSpec(unittest.TestCase):
         self.assertEqual(cons["identity"]["note"], "zero by construction")
         self.assertIsNotNone(cons["ours_ltv2"]["note"])
         self.assertIsNone(cons["ants"]["note"])
-        self.assertEqual(cons["multimorph_n101"]["subjects"], "/tmp/x/results/pet_template/subset_n101.txt")
+        self.assertIsNone(cons["multimorph"]["subjects"])
+        self.assertEqual((cons["multimorph"]["proc_b"], cons["multimorph"]["fields_b"]),
+                         ("/tmp/x/data/processed/adni_tau_pet_mni_v2", "/tmp/x/baselines/multimorph/adni_tau_pet_v2_results"))
+        self.assertEqual(cons["ours_synthv2"]["fields_a"], "/tmp/x/results/predict_adni_tau/t1_synthv2_tta_flip8_rc2/fields")
         loo = [p["name"] for p in PTE.loo_parts(spec)]
-        self.assertEqual(loo, ["t1_ours_synth", "pet_ours_synth", "t1_ours_synthv2", "pet_ours_synthv2", "t1_ours_ltv2",
-                               "t1_ours_synthv2_n101", "pet_ours_synthv2_n101"])
+        self.assertEqual(loo, ["t1_ours_synth", "pet_ours_synth", "t1_ours_synthv2", "pet_ours_synthv2", "t1_ours_ltv2"])
         lp = PTE.loo_parts(spec)[0]
         self.assertEqual(lp["out"], "/tmp/x/results/template_loo/adni_t1_ours_synth")
         self.assertEqual(lp["argv"][lp["argv"].index("--checkpoint") + 1], "auto")
@@ -245,7 +257,7 @@ class TestSpec(unittest.TestCase):
         self.assertEqual([dv[i + 1].split("=")[0] for i, x in enumerate(dv) if x == "--atlas"],
                          ["mean", "jacw", "learned"])
         cols = [c["key"] for c in PTE.figure_columns(spec, "pet")]
-        self.assertEqual(cols, ["pet_brainmorph", "pet_ants", "pet_multimorph_n101", "pet_ours_synth_mean",
+        self.assertEqual(cols, ["pet_brainmorph", "pet_ants", "pet_multimorph", "pet_ours_synth_mean",
                                 "pet_ours_synth_jacw", "pet_ours_synthv2_learned", "t1_ours_synthv2_learned"])
         self.assertEqual(len(PTE.figure_columns(spec, "t1")), 6)
 
@@ -315,7 +327,7 @@ class TestSpec(unittest.TestCase):
             c = {p["name"]: p for p in PTE.consistency_parts(spec)}["ants"]
             self.assertEqual((c["proc_b"], c["fields_b"]), (tmp + "/data/processed/adni_tau_pet_mni_v2",
                                                             tmp + "/b/ants/adni_tau_pet_v2_results/d"))
-            self.assertEqual(PTE.load_spec(tmp)["processed"]["pet"], tmp + "/data/processed/adni_tau_pet_mni")
+            self.assertEqual(PTE.load_spec(tmp)["processed"]["pet"], tmp + "/data/processed/adni_tau_pet_mni_v2")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -698,9 +710,9 @@ class TestSlurmScript(unittest.TestCase):
             runs = [ln for ln in lines if ln.startswith("RUN ")]
             parts = PTE.eval_parts(PTE.load_spec(tmp), 12)
             self.assertEqual(len(runs), len(parts))
-            self.assertEqual(len(runs), 46)
+            self.assertEqual(len(runs), 34)
             self.assertEqual([ln.split(":", 1)[0][4:] for ln in runs], [p["name"] for p in parts])
-            self.assertEqual(len([ln for ln in lines if ln.startswith("GATE ")]), 13)
+            self.assertEqual(len([ln for ln in lines if ln.startswith("GATE ")]), 11)
             self.assertIn("--workers 12", runs[0])
             self.assertIn("--processed-dir %s/data/processed/adni_tau_t1_mni" % tmp, runs[0])
             self.assertFalse(os.path.exists(os.path.join(tmp, "results")))

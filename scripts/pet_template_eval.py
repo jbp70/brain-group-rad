@@ -3,14 +3,15 @@
 
 Question: how much do the labels of a population template degrade when the template is built from
 the PET images instead of the T1s? Every method registers the N = 202 MNI-affine baseline tau PETs
-(dataset adni_tau_pet_mni) and, separately, the T1s of the same patients (adni_tau_t1_mni). Both
+(dataset adni_tau_pet_mni_v2, recipe-2 PET -> T1 registration; PET run outputs are named *pet_v2*) and, separately, the T1s of the same patients (adni_tau_t1_mni). Both
 datasets share ONE grid and ONE set of labels (the T1 SynthSeg labels, byte-copied into the PET
 folders), so the T1 labels are the ground truth for both groups and every metric is comparable.
 
 Stages (python scripts/pet_template_eval.py <stage> --proj P [--spec JSON] ...):
   subset       seeded patient subset (default N 101, seed 0) of the ids present in BOTH datasets
-               -> results/pet_template/subset_n101.txt (MultiMorph is infeasible at N 202; the
-               N 101 methods use this list); refuses to overwrite a different list (exit 2)
+               -> results/pet_template/subset_n101.txt (for methods with "subset": "n101"; the
+               default spec has none since MultiMorph runs at N 202 with 600G on rtx8000);
+               refuses to overwrite a different list (exit 2)
   parts        list every part of every stage (kind + argv); touches no file
   eval         `python -m evaluation run` in-process per part (evaluation.evaluate.main):
                  <mod>_<m>        labels synthseg, all ordered pairs, --forward-metrics, the method's
@@ -59,7 +60,7 @@ cortex |grad| raw and normalised by p90_p10 (primary for PET) and wm_cortex (tem
 Spec: DEFAULT_SPEC below; --spec JSON replaces its top-level keys (same structure; '{proj}' and
 '{mod}' placeholders; method fields: identity, fields (path with '{mod}', or {modality: path}),
 conv, modalities, subset, templates {tpl: [atlas, atlas_seg]}, primary, ours, title). The PET-MNI dataset is
-spec "processed" "pet" (default adni_tau_pet_mni; e.g. adni_tau_pet_mni_v2 via --spec). Every non-identity method has
+spec "processed" "pet" (default adni_tau_pet_mni_v2; the superseded adni_tau_pet_mni via --spec). Every non-identity method has
 <fields>/{subject_dir}_{fwd,inv,moved}.nii.gz and <fields>/atlas.nii.gz + atlas_seg.nii.gz.
 
 Commands (cluster; slurm/pet_template_eval.sh wraps them, basic partition, 12 CPUs):
@@ -98,8 +99,16 @@ CONV = "xyz +++ mm"
 _PRED = "{proj}/results/predict_adni_tau/"
 _TPL_SYNTH = {"mean": ["atlas_mean.nii.gz", "atlas_seg_vote.nii.gz"], "jacw": ["atlas_jacw.nii.gz", "atlas_seg.nii.gz"]}
 _TPL_V2 = dict(_TPL_SYNTH, learned=["atlas_learned.nii.gz", "atlas_seg.nii.gz"])
+_PET2 = "adni_tau_pet_v2"  # output names of the runs on the recipe-2 PET dataset adni_tau_pet_mni_v2
+
+
+def _by_mod(t1, pet):
+    return {"t1": t1, "pet": pet}
+
+
 DEFAULT_SPEC = {
-    "processed": {"t1": "{proj}/data/processed/adni_tau_t1_mni", "pet": "{proj}/data/processed/adni_tau_pet_mni"},
+    # PET = the recipe-2 dataset (T1 -> PET alignment fix, 2026-12-12); recipe-1 adni_tau_pet_mni is superseded
+    "processed": {"t1": "{proj}/data/processed/adni_tau_t1_mni", "pet": "{proj}/data/processed/adni_tau_pet_mni_v2"},
     "modalities": ["t1", "pet"],
     "modality_titles": {"t1": "T1", "pet": "PET"},
     "label_name": "synthseg",
@@ -116,24 +125,28 @@ DEFAULT_SPEC = {
               "out": "{proj}/results/pet_template"},
     "methods": {
         "identity": {"identity": True, "title": "Identity (MNI affine)"},
-        "ants": {"fields": "{proj}/baselines/ants/adni_tau_{mod}_results/deformable_nolinear", "title": "ANTs SyN"},
-        "brainmorph": {"fields": "{proj}/baselines/brainmorph/adni_tau_{mod}_results/tps_0", "title": "BrainMorph"},
-        "ours_synth": {"fields": _PRED + "{mod}_synth_tta_flip8_rc2/fields", "templates": _TPL_SYNTH,
-                       "primary": "jacw", "ours": True, "title": "Ours synth"},
-        "ours_synthv2": {"fields": _PRED + "{mod}_synthv2_tta_flip8_rc2/fields", "templates": _TPL_V2,
-                         "primary": "learned", "ours": True, "title": "Ours synth V2"},
+        "ants": {"fields": _by_mod("{proj}/baselines/ants/adni_tau_t1_results/deformable_nolinear",
+                                   "{proj}/baselines/ants/" + _PET2 + "_results/deformable_nolinear"),
+                 "title": "ANTs SyN"},
+        "brainmorph": {"fields": _by_mod("{proj}/baselines/brainmorph/adni_tau_t1_results/tps_0",
+                                         "{proj}/baselines/brainmorph/" + _PET2 + "_results/tps_0"),
+                       "title": "BrainMorph"},
+        "multimorph": {"fields": _by_mod("{proj}/baselines/multimorph/adni_tau_t1_results",
+                                         "{proj}/baselines/multimorph/" + _PET2 + "_results"),
+                       "title": "MultiMorph"},
+        "ours_synth": {"fields": _by_mod(_PRED + "t1_synth_tta_flip8_rc2/fields", _PRED + "pet_v2_synth_tta_flip8_rc2/fields"),
+                       "templates": _TPL_SYNTH, "primary": "jacw", "ours": True, "title": "Ours synth"},
+        "ours_synthv2": {"fields": _by_mod(_PRED + "t1_synthv2_tta_flip8_rc2/fields",
+                                           _PRED + "pet_v2_synthv2_tta_flip8_rc2/fields"),
+                         "templates": _TPL_V2, "primary": "learned", "ours": True, "title": "Ours synth V2"},
         "ours_ltv2": {"modalities": ["t1"], "fields": _PRED + "t1_ltv2_tta_flip8_rc2/fields", "templates": _TPL_V2,
                       "primary": "learned", "ours": True, "title": "Ours V2 (T1-trained)"},
-        "identity_n101": {"identity": True, "subset": "n101", "title": "Identity N 101"},
-        "multimorph_n101": {"fields": "{proj}/baselines/multimorph/adni_tau_{mod}_n101_results", "subset": "n101",
-                            "title": "MultiMorph N 101"},
-        "ours_synthv2_n101": {"fields": _PRED + "{mod}_synthv2_n101_tta_flip8_rc2/fields", "subset": "n101",
-                              "templates": _TPL_V2, "primary": "learned", "ours": True,
-                              "title": "Ours synth V2 N 101"},
+        # N 101 methods (identity_n101, multimorph_n101, ours_synthv2_n101 on subset n101) were dropped
+        # 2026-12-12: MultiMorph runs at N 202 (rtx8000, 600G); add them back via --spec if needed
     },
     # figure columns: method[:template] of the figure's modality, plus a reference column of another
     # modality (mod:method[:template]) when it differs from the figure's modality
-    "figure_columns": ["brainmorph", "ants", "multimorph_n101", "ours_synth:mean", "ours_synth:jacw",
+    "figure_columns": ["brainmorph", "ants", "multimorph", "ours_synth:mean", "ours_synth:jacw",
                        "ours_synthv2:learned"],
     "figure_reference": "t1:ours_synthv2:learned",
 }
