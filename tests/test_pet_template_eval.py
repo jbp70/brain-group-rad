@@ -287,6 +287,38 @@ class TestSpec(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_spec_points_pet_at_another_dataset(self):
+        """A recipe-2 PET dataset (adni_tau_pet_mni_v2): spec 'processed' + per-modality 'fields' dicts reach every
+        stage; string fields keep the '{mod}' pattern."""
+        tmp = tempfile.mkdtemp(prefix="pte_v2_")
+        try:
+            sp = os.path.join(tmp, "spec.json")
+            v2 = "{proj}/data/processed/adni_tau_pet_mni_v2"
+            with open(sp, "w") as f:
+                json.dump({"processed": {"t1": "{proj}/data/processed/adni_tau_t1_mni", "pet": v2},
+                           "roots": {k: "{proj}/results/v2/" + k for k in ("eval", "consistency", "loo", "detail",
+                                                                            "out")},
+                           "methods": {"identity": {"identity": True},
+                                       "ants": {"fields": {"t1": "{proj}/b/ants/adni_tau_t1_results/d",
+                                                           "pet": "{proj}/b/ants/adni_tau_pet_v2_results/d"}},
+                                       "bm": {"fields": "{proj}/b/bm/adni_tau_{mod}_results/tps_0"}}}, f)
+            spec = PTE.load_spec(tmp, sp)
+            self.assertEqual(spec["processed"]["pet"], tmp + "/data/processed/adni_tau_pet_mni_v2")
+            self.assertEqual(PTE.mfields(spec["methods"]["ants"], "pet"), tmp + "/b/ants/adni_tau_pet_v2_results/d")
+            self.assertEqual(PTE.mfields(spec["methods"]["ants"], "t1"), tmp + "/b/ants/adni_tau_t1_results/d")
+            self.assertEqual(PTE.mfields(spec["methods"]["bm"], "pet"), tmp + "/b/bm/adni_tau_pet_results/tps_0")
+            by = {p["name"]: p for p in PTE.eval_parts(spec)}
+            a = by["pet_ants"]["argv"]
+            self.assertEqual(a[a.index("--processed-dir") + 1], tmp + "/data/processed/adni_tau_pet_mni_v2")
+            self.assertEqual(a[a.index("--atlas") + 1], tmp + "/b/ants/adni_tau_pet_v2_results/d/atlas.nii.gz")
+            self.assertEqual(a[a.index("--out") + 1], tmp + "/results/v2/eval/pet_ants")
+            c = {p["name"]: p for p in PTE.consistency_parts(spec)}["ants"]
+            self.assertEqual((c["proc_b"], c["fields_b"]), (tmp + "/data/processed/adni_tau_pet_mni_v2",
+                                                            tmp + "/b/ants/adni_tau_pet_v2_results/d"))
+            self.assertEqual(PTE.load_spec(tmp)["processed"]["pet"], tmp + "/data/processed/adni_tau_pet_mni")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 # ============================================================================ subset
 class TestSubset(unittest.TestCase):

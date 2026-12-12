@@ -57,8 +57,9 @@ pair_dice, pair_lncc, pair_fold_pct, pair_logjac_std, fold_fwd_pct, template_lnc
 cortex |grad| raw and normalised by p90_p10 (primary for PET) and wm_cortex (template_detail).
 
 Spec: DEFAULT_SPEC below; --spec JSON replaces its top-level keys (same structure; '{proj}' and
-'{mod}' placeholders; method fields: identity, fields, conv, modalities, subset, templates
-{tpl: [atlas, atlas_seg]}, primary, ours, title). Every non-identity method has
+'{mod}' placeholders; method fields: identity, fields (path with '{mod}', or {modality: path}),
+conv, modalities, subset, templates {tpl: [atlas, atlas_seg]}, primary, ours, title). The PET-MNI dataset is
+spec "processed" "pet" (default adni_tau_pet_mni; e.g. adni_tau_pet_mni_v2 via --spec). Every non-identity method has
 <fields>/{subject_dir}_{fwd,inv,moved}.nii.gz and <fields>/atlas.nii.gz + atlas_seg.nii.gz.
 
 Commands (cluster; slurm/pet_template_eval.sh wraps them, basic partition, 12 CPUs):
@@ -203,7 +204,12 @@ def mods_of(spec, m):
 
 
 def mfields(m, mod):
-    return m["fields"].replace("{mod}", mod) if m.get("fields") else None
+    """Fields folder of method m for modality mod: 'fields' is a path with '{mod}', or {modality: path} (e.g. a PET
+    run on another processed dataset, adni_tau_pet_mni_v2, whose outputs do not follow the '{mod}' pattern)."""
+    f = m.get("fields")
+    if isinstance(f, dict):
+        f = f.get(mod)
+    return f.replace("{mod}", mod) if f else None
 
 
 def conv_of(m):

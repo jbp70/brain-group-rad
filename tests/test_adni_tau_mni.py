@@ -72,9 +72,13 @@ class TestSelftestChecks(unittest.TestCase):
         self.assertLess(M.check_itk_roundtrip(self.tmp), 1e-9)
 
     def test_selftest_command(self):
+        """Local parts only (no --ants): checks (i)-(vi) + the final line."""
         rc, out, _ = quiet(M.main, ["selftest"])
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out.count("PASS"), 5)
+        self.assertEqual(out.count("PASS"), 7)
+        self.assertNotIn("ANTs parts", out)
+        for k in ("(v) phantom", "(vi) CR residual"):
+            self.assertIn(k, out)
 
     def test_realistic_petproc_legacy_check_fails_new_passes(self):
         """PETproc is masked + clipped like the real pipeline: the QC_VERSION 1 construction flags it (as on real
@@ -200,23 +204,28 @@ class TestT1Finish(_Layout):
         self.assertFalse(os.path.exists(os.path.join(self.t1m, self.PIDS[0] + "_T1w", "mni_check.json")))
 
 
-class TestPet(_Layout):
+class _PetFixture(_Layout):
+    """Two synthetic patients after t1-finish; ants_register / ants_apply / register_residual replaced by exact
+    stand-ins (every registration returns the patient's true R)."""
 
     def setUp(self):
         super().setUp()
         self.finish()
         self.calls = []
+        self.specs = []
 
-        def register(fixed, moving, prefix, threads, ants_bin):
-            pid = os.path.basename(os.path.dirname(fixed))[:-len("_T1w")]
-            self.calls.append(pid)
-            return M.fake_register(self.s[pid]["R"])(fixed, moving, prefix, threads, ants_bin)
+        def ants(spec, threads, ants_bin):
+            pid = spec["patient"]
+            self.specs.append(dict(spec))
+            if spec["stage"] == "head" and spec["start"] == "identity":
+                self.calls.append(pid)                     # once per registered patient
+            return M.fake_ants(self.s[pid]["R"])(spec, threads, ants_bin)
 
-        self._orig = (M.register_rigid, M.ants_apply, M.register_residual)
-        M.register_rigid, M.ants_apply, M.register_residual = register, M.fake_apply, M.fake_residual()
+        self._orig = (M.ants_register, M.ants_apply, M.register_residual)
+        M.ants_register, M.ants_apply, M.register_residual = ants, M.fake_apply, M.fake_residual()
 
     def tearDown(self):
-        M.register_rigid, M.ants_apply, M.register_residual = self._orig
+        M.ants_register, M.ants_apply, M.register_residual = self._orig
         super().tearDown()
 
     def qc_of(self, pid):
@@ -234,6 +243,21 @@ class TestPet(_Layout):
     def pet(self, *extra):
         return quiet(M.main, ["pet", "--pet-processed", self.petp, "--t1-processed", self.t1p, "--t1-mni", self.t1m,
                               "--out-dir", self.out, "--ants-bin", ""] + list(extra))
+
+    def make_legacy_qc(self, pid, root=None):
+        """Turn a qc.json into a QC_VERSION 1 record."""
+        q = os.path.join(root or self.out, pid + "_PET", "qc.json")
+        rec = _json(q)
+        for k in list(rec):
+            if (k.startswith(("ants_e2e", "residual_", "mask_", "reference_"))
+                    or k in ("qc_version", "recipe_version", "mode", "image_recompute_max_abs")):
+                rec.pop(k)
+        rec["ants_vs_ours_ncc"] = 0.167
+        with open(q, "w") as f:
+            json.dump(rec, f)
+
+
+class TestPet(_PetFixture):
 
     def test_end_to_end(self):
         rc, out, err = self.pet()
@@ -256,8 +280,17 @@ class TestPet(_Layout):
             self.assertLessEqual(float(y.max()), 1.0)
             meta = _json(os.path.join(d, "meta.json"))
             self.assertEqual(meta["status"], "completed")
-            self.assertEqual(meta["row"]["dataset"], "adni_tau_pet_mni")
+            self.assertEqual(meta["row"]["dataset"], "pet_mni")              # the --out-dir folder name
             self.assertEqual(meta["row"]["subject"], pid)
+            # recipe 2 recorded: version, parameters, the per-start candidates and the chosen one
+            self.assertEqual(meta["recipe"]["version"], M.RECIPE_VERSION)
+            self.assertEqual(meta["recipe"]["refine_starts"], list(M.REFINE_STARTS))
+            reg = meta["registration"]
+            self.assertEqual([c["start"] for c in reg["candidates"]], list(M.REFINE_STARTS))
+            self.assertEqual(list(reg["head"]), list(M.HEAD_STARTS))
+            self.assertEqual(reg["chosen_start"], "identity")                   # equal costs: the first start
+            self.assertEqual(reg["raw_t1"], os.path.join(self.tmp, "raw", pid, "t1_raw.nii.gz"))
+            self.assertIsNone(reg["pet_smoothing_sigma_vox"])                   # 2 mm native PET: no smoothing
             s = self.s[pid]
             want = np.linalg.inv(s["C_pet"]) @ s["R"] @ s["A_T1"]
             self.assertTrue(np.allclose(meta["matrices"]["M"], want, atol=1e-6))
@@ -267,8 +300,12 @@ class TestPet(_Layout):
             y_want, _ = M.normalize_intensity(res, lab > 0, 99.5, None)
             self.assertTrue(np.array_equal(y, y_want))
             qc = _json(os.path.join(d, "qc.json"))
-            self.assertEqual((qc["qc_version"], qc["mode"]), (M.QC_VERSION, "pet"))
+            self.assertEqual((qc["qc_version"], qc["recipe_version"], qc["mode"]),
+                             (M.QC_VERSION, M.RECIPE_VERSION, "pet"))
             self.assertNotIn("ants_vs_ours_ncc", qc)
+            for k in ("residual_cr_mean_mm", "mask_dice", "mask_inferior_shortfall_mm"):
+                self.assertIn(k, qc)
+            self.assertIsNone(qc["reference_change_mean_mm"])                   # no --reference-dir
             self.assertGreaterEqual(qc["ants_e2e_ncc"], M.FLAG_E2E_NCC)
             self.assertEqual(qc["ants_e2e_voxels"], int((lab > 0).sum()))
             self.assertEqual((qc["residual_mean_mm"], qc["residual_max_mm"], qc["residual_rotation_deg"]),
@@ -307,10 +344,15 @@ class TestPet(_Layout):
         self.assertIn("1 failed (%s)" % bad, out)
         self.assertEqual(_json(os.path.join(self.out, bad + "_PET", "meta.json"))["status"], "failed")
         self.assertEqual(_json(os.path.join(self.out, self.PIDS[1] + "_PET", "meta.json"))["status"], "completed")
+        self.assertNotIn(bad, self.calls)                  # input check before any registration
         # the failed patient is redone on the next run without --overwrite
+        m["registration"].pop("perturbation")
+        with open(p, "w") as f:
+            json.dump(m, f)
         self.calls[:] = []
-        self.pet()
-        self.assertEqual(self.calls, [bad])
+        rc, out, _ = self.pet()
+        self.assertEqual((rc, self.calls), (0, [bad]))
+        self.assertIn("1 already completed", out)
 
     def test_no_ants_check(self):
         rc, _, _ = self.pet("--no-ants-check")
@@ -432,7 +474,7 @@ class TestPet(_Layout):
 
     def test_residual_inputs_and_flag(self):
         """The residual registration gets the T1-MNI image (fixed), the UNMASKED composed PET (moving) and the
-        dilated label mask; a 3 mm residual is reported and flagged, 1 mm is not."""
+        label mask ERODED by ERODE_VOX (QC_VERSION 3); a 3.5 mm residual is reported and flagged, 1 mm is not."""
         from scipy import ndimage
         pid = self.PIDS[0]
         seen = []
@@ -443,19 +485,21 @@ class TestPet(_Layout):
                 return M.fake_residual(M._trans(shift))(fixed, moving, mask, prefix, threads, ants_bin)
             return run
 
-        M.register_residual = residual([3.0, 0.0, 0.0])
+        M.register_residual = residual([3.5, 0.0, 0.0])
         rc, _, _ = self.pet("--patients", pid)
         self.assertEqual(rc, 0)
         fixed, moving, mask = seen[0]
         lab, _ = load_data(os.path.join(self.t1m, pid + "_T1w", "labels_synthseg.nii.gz"), np.int32)
         self.assertEqual(fixed, os.path.join(self.t1m, pid + "_T1w", "image.nii.gz"))
-        self.assertTrue(np.array_equal(mask > 0, ndimage.binary_dilation(lab > 0, iterations=M.DILATION_VOX)))
+        ero = ndimage.binary_erosion(lab > 0, iterations=M.ERODE_VOX)
+        self.assertTrue(ero.any())
+        self.assertTrue(np.array_equal(mask > 0, ero))
         self.assertGreater(float(np.abs(moving[lab == 0]).max()), 0.0)          # not masked
         qc = self.qc_of(pid)
         y, _ = load_data(os.path.join(self.out, pid + "_PET", "image.nii.gz"), np.float32)
         self.assertTrue(np.allclose(np.clip(moving / qc["p_hi"], 0, 1)[lab > 0], y[lab > 0], atol=1e-6))  # unnormalised
-        self.assertAlmostEqual(qc["residual_mean_mm"], 3.0, places=6)
-        self.assertAlmostEqual(qc["residual_max_mm"], 3.0, places=6)
+        self.assertAlmostEqual(qc["residual_mean_mm"], 3.5, places=6)
+        self.assertAlmostEqual(qc["residual_max_mm"], 3.5, places=6)
         M.qc_flags([qc])
         self.assertIn("residual_mean_mm", qc["flags"])
         M.register_residual = residual([0.0, 1.0, 0.0])
@@ -468,22 +512,36 @@ class TestPet(_Layout):
     def qc(self, *extra):
         return quiet(M.main, ["qc", "--pet-mni", self.out, "--t1-mni", self.t1m] + list(extra))
 
-    def test_qc_flags(self):
-        self.pet()
-        q = os.path.join(self.out, self.PIDS[1] + "_PET", "qc.json")
+    def neutral_new_qc(self, pid, **kw):
+        """Set the QC_VERSION 3 keys that the tiny synthetic layout cannot make meaningful (its PET 'mask' is a small
+        box, its PET a linear field) to passing values, plus kw."""
+        q = os.path.join(self.out, pid + "_PET", "qc.json")
         rec = _json(q)
-        rec.update(rotation_deg=25.0, ants_e2e_ncc=0.5, residual_mean_mm=3.0)
+        rec.update(mask_dice=0.97, mask_inferior_shortfall_mm=2.0, residual_cr_mean_mm=1.0)
+        rec.update(kw)
         with open(q, "w") as f:
             json.dump(rec, f)
+
+    def test_qc_flags(self):
+        self.pet()
+        self.neutral_new_qc(self.PIDS[0])
+        self.neutral_new_qc(self.PIDS[1], rotation_deg=25.0, ants_e2e_ncc=0.5, residual_mean_mm=3.5,
+                            residual_cr_mean_mm=4.0, mask_dice=0.87, mask_inferior_shortfall_mm=25.0)
         rc, out, _ = self.qc("--no-png")
         self.assertEqual(rc, 0)
         s = _json(os.path.join(self.out, "_qc", "summary.json"))
         self.assertEqual(s["n_patients"], 2)
-        self.assertEqual(s["flagged"], {self.PIDS[1]: ["ants_e2e_ncc", "residual_mean_mm"]})   # rotation: info only
+        self.assertEqual(s["flagged"], {self.PIDS[1]: ["ants_e2e_ncc", "residual_mean_mm", "residual_cr_mean_mm",
+                                                       "mask_dice", "mask_inferior_shortfall"]})  # rotation: info only
+        self.assertEqual(s["recipe_versions"], {str(M.RECIPE_VERSION): 2})
         self.assertEqual(s["thresholds"]["ants_e2e_ncc_min"], M.FLAG_E2E_NCC)
         self.assertEqual(s["thresholds"]["residual_mean_mm_max"], M.FLAG_RESIDUAL_MM)
+        self.assertEqual(s["thresholds"]["residual_cr_mean_mm_max"], M.FLAG_RESIDUAL_CR_MM)
+        self.assertEqual(s["thresholds"]["mask_dice_min"], M.FLAG_MASK_DICE)
+        self.assertEqual(s["thresholds"]["mask_inferior_shortfall_mm_max"], M.FLAG_MASK_SHORTFALL_MM)
         self.assertEqual(s["rotation_deg"]["max"], 25.0)
-        self.assertEqual(s["residual_mean_mm"]["max"], 3.0)
+        self.assertEqual(s["residual_mean_mm"]["max"], 3.5)
+        self.assertEqual(s["reference"]["n_compared"], 0)
         self.assertIn("FLAG %s" % self.PIDS[1], out)
         with open(os.path.join(self.out, "_qc", "qc_summary.csv")) as f:
             lines = f.read().splitlines()
@@ -502,19 +560,22 @@ class TestPet(_Layout):
         rows[3]["mat_check_ncc"] = 0.9
         rows[5]["ants_e2e_ncc"] = 0.998
         rows[6]["ants_e2e_ncc"] = float("nan")
-        rows[7]["residual_mean_mm"] = 2.01
-        rows[8]["residual_mean_mm"] = 2.0
+        rows[7]["residual_mean_mm"] = 3.01
+        rows[8]["residual_mean_mm"] = 3.0                                   # QC_VERSION 2 flagged > 2 mm
         rows[9]["rotation_deg"] = 30.0
         rows[10]["image_recompute_max_abs"] = 1e-3
         rows[11]["image_recompute_max_abs"] = 0.0
-        rows[12].pop("qc_version")
+        rows[12]["qc_version"] = 2                                          # old qc.json: rerun --check-only
         rows[12]["ants_vs_ours_ncc"] = 0.2
         rows[13].update(ants_e2e_ncc=None, residual_mean_mm=None)          # --no-ants-check
+        rows[14].update(residual_cr_mean_mm=3.2, mask_dice=0.929)
+        rows[15].update(residual_cr_mean_mm=3.0, mask_dice=0.93, mask_inferior_shortfall_mm=20.0)
+        rows[4].update(mask_inferior_shortfall_mm=20.5)
         M.qc_flags(rows)
-        self.assertEqual([r["flags"] for r in rows[:14]],
-                         [["frac_inside"], ["translation_mm"], ["fov_lost_frac"], ["mat_check_ncc"], [],
-                          ["ants_e2e_ncc"], ["ants_e2e_ncc"], ["residual_mean_mm"], [], [], ["image_recompute"], [],
-                          ["qc_version"], []])
+        self.assertEqual([r["flags"] for r in rows],
+                         [["frac_inside"], ["translation_mm"], ["fov_lost_frac"], ["mat_check_ncc"],
+                          ["mask_inferior_shortfall"], ["ants_e2e_ncc"], ["ants_e2e_ncc"], ["residual_mean_mm"], [],
+                          [], ["image_recompute"], [], ["qc_version"], [], ["residual_cr_mean_mm", "mask_dice"], []])
 
     @unittest.skipIf(not HAVE_MPL, "matplotlib not available")
     def test_qc_png(self):
@@ -535,16 +596,6 @@ class TestPet(_Layout):
                     with open(p, "rb") as fh:
                         snap[os.path.relpath(p, self.out)] = (fh.read(), os.stat(p).st_mtime_ns)
         return snap
-
-    def make_legacy_qc(self, pid):
-        q = os.path.join(self.out, pid + "_PET", "qc.json")
-        rec = _json(q)
-        for k in list(rec):
-            if k.startswith(("ants_e2e", "residual_")) or k in ("qc_version", "mode", "image_recompute_max_abs"):
-                rec.pop(k)
-        rec["ants_vs_ours_ncc"] = 0.167
-        with open(q, "w") as f:
-            json.dump(rec, f)
 
     def check(self, *extra):
         return self.pet("--check-only", *extra)
@@ -571,6 +622,8 @@ class TestPet(_Layout):
             self.assertGreaterEqual(qc["ants_e2e_ncc"], M.FLAG_E2E_NCC)
             self.assertEqual(qc["residual_mean_mm"], 0.0)
             self.assertAlmostEqual(qc["rotation_deg"], 4.0, places=4)
+        for pid in self.PIDS:
+            self.neutral_new_qc(pid)
         rc, out, _ = self.qc("--no-png")
         s = _json(os.path.join(self.out, "_qc", "summary.json"))
         self.assertEqual((s["n_patients"], s["n_flagged"]), (2, 0))
@@ -608,6 +661,8 @@ class TestPet(_Layout):
         self.assertEqual(rc, 0)
         self.assertGreater(self.qc_of(pid)["image_recompute_max_abs"], 1e-3)
         self.assertEqual(self.qc_of(self.PIDS[0])["image_recompute_max_abs"], 0.0)
+        for p in self.PIDS:
+            self.neutral_new_qc(p)
         self.qc("--no-png")
         self.assertEqual(_json(os.path.join(self.out, "_qc", "summary.json"))["flagged"], {pid: ["image_recompute"]})
 
@@ -655,6 +710,353 @@ class TestPet(_Layout):
         self.assertEqual(rc, 1)
         self.assertIn("antsRegistration exploded", err)
         self.assertFalse(os.path.isdir(os.path.join(self.out, pid + "_PET", "logs")))
+
+
+class TestRecipeAndDirs(_PetFixture):
+    """Recipe-2 selection logic, recipe versions and the output-folder rules (same fixture as TestPet)."""
+
+    def setUp(self):
+        super().setUp()
+        self.new = os.path.join(self.tmp, "pet_mni_v2")
+
+    def pet_to(self, out, *extra):
+        return quiet(M.main, ["pet", "--pet-processed", self.petp, "--t1-processed", self.t1p, "--t1-mni", self.t1m,
+                              "--out-dir", out, "--ants-bin", ""] + list(extra))
+
+    def tree(self, root):
+        """{relative path: (bytes, mtime_ns)} of every file under root."""
+        snap = {}
+        for r, _, files in os.walk(root):
+            for f in files:
+                p = os.path.join(r, f)
+                with open(p, "rb") as fh:
+                    snap[os.path.relpath(p, root)] = (fh.read(), os.stat(p).st_mtime_ns)
+        return snap
+
+    def make_recipe1(self, root):
+        """Turn completed outputs into what the c6daf71 code wrote (no 'recipe' / 'registration' in meta.json)."""
+        for pid in self.PIDS:
+            p = os.path.join(root, pid + "_PET", "meta.json")
+            m = _json(p)
+            m.pop("recipe")
+            m.pop("registration")
+            with open(p, "w") as f:
+                json.dump(m, f)
+
+    def test_multistart_picks_lowest_admissible_cost(self):
+        """Every refinement start is run; the anchor is the best head-start refinement; a far-off start with the
+        best cost is rejected by the gate; the best admissible cost wins and its .mat is the output."""
+        pid = self.PIDS[0]
+        R = self.s[pid]["R"]
+        offs = {"identity": [10.0, 0, 0], "com": [1.0, 0, 0], "head_identity": [0, 0.5, 0], "head_com": [0, 0, 0]}
+        costs = {"identity": -10.0, "com": -5.0, "head_identity": -1.0, "head_com": -2.0}
+        seen = []
+
+        def ants(spec, threads, ants_bin):
+            seen.append((spec["stage"], spec["start"], spec["init"], spec["fixed_mask"]))
+            m = R @ M._trans(offs[spec["start"]]) if spec["stage"] == "refine" else R
+            return M.fake_ants(m)(spec, threads, ants_bin)
+
+        class Cost:
+            n_samples = 1
+
+            def __init__(self, *a, **k):
+                pass
+
+            def __call__(self, Rm):
+                t = (np.linalg.inv(R) @ Rm)[:3, 3]
+                return next((costs[k] for k, o in offs.items() if np.allclose(t, o, atol=1e-6)), 0.0)
+
+        M.ants_register, orig = ants, M.MICost
+        M.MICost = Cost
+        try:
+            rc, out, err = self.pet("--patients", pid)
+        finally:
+            M.MICost = orig
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([s[:2] for s in seen], [("head", "identity"), ("head", "com")]
+                         + [("refine", st) for st in M.REFINE_STARTS])
+        heads = [s for s in seen if s[0] == "head"]
+        self.assertTrue(all(s[3] is None for s in heads))                       # head MI: no masks
+        self.assertTrue(heads[0][2].endswith("identity.mat") and heads[1][2] == 1)
+        refs = {s[1]: s for s in seen if s[0] == "refine"}
+        self.assertTrue(all(s[3].endswith("refine_fixed_mask.nii.gz") for s in refs.values()))
+        self.assertTrue(refs["head_com"][2].endswith("head_com_0GenericAffine.mat"))
+        self.assertTrue(refs["head_identity"][2].endswith("head_identity_0GenericAffine.mat"))
+        self.assertEqual(refs["com"][2], 1)
+        meta = _json(os.path.join(self.out, pid + "_PET", "meta.json"))
+        reg = meta["registration"]
+        self.assertEqual((reg["anchor_start"], reg["chosen_start"]), ("head_com", "com"))
+        cand = {c["start"]: c for c in reg["candidates"]}
+        self.assertFalse(cand["identity"]["admissible"])
+        self.assertAlmostEqual(cand["identity"]["vs_anchor_mean_mm"], 10.0, places=6)
+        self.assertTrue(cand["com"]["admissible"] and cand["head_identity"]["admissible"])
+        self.assertTrue(np.allclose(meta["matrices"]["R"], R @ M._trans([1.0, 0, 0]), atol=1e-9))
+        self.assertTrue(np.allclose(M.C.read_itk_affine(os.path.join(self.out, pid + "_PET",
+                                                                       "pet_to_t1_0GenericAffine.mat")),
+                                    R @ M._trans([1.0, 0, 0]), atol=1e-9))
+
+    def test_real_cost_prefers_the_true_transform(self):
+        """On the head phantom the selection cost (MI inside the eroded T1 mask) ranks the true R first among
+        candidates 1-2 mm / 2 deg off (all within the gate)."""
+        s = M.build_phantom(os.path.join(self.tmp, "ph"))
+        R = s["R"]
+        c = np.r_[s["brain_points"].mean(0)]
+        wrong = {"identity": R @ M.rigid_about([0, 0, 2.0, 0, 0, 0], c), "com": R @ M._trans([1.5, 0, 0]),
+                 "head_identity": R @ M._trans([0, 0, -2.0]), "head_com": R}
+
+        def ants(spec, threads, ants_bin):
+            return M.fake_ants(wrong[spec["start"]] if spec["stage"] == "refine" else R)(spec, threads, ants_bin)
+
+        work = os.path.join(self.tmp, "w")
+        os.makedirs(work)
+        native, nimg = load_data(s["native_path"], np.float32)
+        mat, Rb, rec = M.register_pet_to_t1(s["pid"], os.path.join(s["t1_processed"], s["pid"] + "_T1w"), native,
+                                            nimg.affine, s["C_pet"], work, 1, "", ants=ants)
+        self.assertEqual(rec["chosen_start"], "head_com", rec["candidates"])
+        self.assertTrue(all(cd["admissible"] for cd in rec["candidates"]))
+        self.assertTrue(np.allclose(Rb, R, atol=1e-6))
+        self.assertTrue(mat.endswith("refine_head_com_0GenericAffine.mat"))
+
+    def test_registration_smoothing(self):
+        self.assertIsNone(M.registration_smoothing(np.diag([2.0, 2.0, 2.0, 1.0])))
+        self.assertIsNone(M.registration_smoothing(np.diag([1.5, 1.5, 3.27, 1.0])))
+        sig = M.registration_smoothing(np.diag([1.02, 1.02, 2.03, 1.0]))
+        fwhm_vox = M.SMOOTH_FWHM_MM / np.array([1.02, 1.02, 2.03])
+        self.assertTrue(np.allclose(sig, fwhm_vox / (2 * np.sqrt(2 * np.log(2)))))
+        # the PET handed to ANTs is the smoothed native PET with header C_pet @ affine (PETproc world)
+        from scipy import ndimage
+        s = M.build_phantom(os.path.join(self.tmp, "ph"), pet_spacing=(1.25, 1.25, 2.5), pet_noise=0.35)
+        seen = []
+
+        def ants(spec, threads, ants_bin):
+            if not seen:
+                seen.append(load_data(spec["moving"], np.float32))
+                seen.append(load_data(spec["fixed"], np.float32))
+            return M.fake_ants(s["R"])(spec, threads, ants_bin)
+
+        work = os.path.join(self.tmp, "w")
+        os.makedirs(work)
+        native, nimg = load_data(s["native_path"], np.float32)
+        _, _, rec = M.register_pet_to_t1(s["pid"], os.path.join(s["t1_processed"], s["pid"] + "_T1w"), native,
+                                         nimg.affine, s["C_pet"], work, 1, "", ants=ants)
+        (pet, pimg), (head, himg) = seen
+        sig = M.registration_smoothing(nimg.affine)
+        self.assertEqual(rec["pet_smoothing_sigma_vox"], sig.tolist())
+        self.assertTrue(np.allclose(pet, ndimage.gaussian_filter(native, sig, mode="nearest"), atol=1e-6))
+        self.assertTrue(np.allclose(pimg.affine, s["C_pet"] @ nimg.affine))
+        raw, rimg = load_data(s["raw_t1"], np.float32)                        # whole head, header only changed
+        self.assertTrue(np.array_equal(head, raw))
+        self.assertTrue(np.allclose(himg.affine, s["C_t1"] @ rimg.affine))
+
+    def test_mask_agreement(self):
+        """Dice and inferior shortfall of the PET SynthStrip mask vs the T1 mask, and their flags."""
+        shape = (30, 30, 40)
+        taff = M._grid_affine(shape, 1.0)
+        t1 = np.zeros(shape, bool)
+        t1[5:25, 5:25, 5:35] = True
+        cases = {"same": t1.copy(), "inferior25": t1.copy(), "short2": t1.copy()}
+        cases["inferior25"][:, :, 5:30] = False
+        cases["short2"][:, :, 5:7] = False
+        out = {}
+        for k, pm in cases.items():
+            p = os.path.join(self.tmp, "%s.nii.gz" % k)
+            save_like(pm.astype(np.float32) * 0.7, taff, p, np.float32)
+            out[k] = M.mask_agreement(p, np.eye(4), np.eye(4), t1, taff)
+        self.assertEqual(out["same"], {"dice": 1.0, "inferior_shortfall_mm": 0.0})
+        self.assertAlmostEqual(out["inferior25"]["inferior_shortfall_mm"], 25.0, delta=0.6)
+        self.assertLess(out["inferior25"]["dice"], M.FLAG_MASK_DICE)
+        self.assertAlmostEqual(out["short2"]["inferior_shortfall_mm"], 2.0, delta=0.6)
+        self.assertGreater(out["short2"]["dice"], M.FLAG_MASK_DICE)
+        rows = [dict(patient=k, qc_version=M.QC_VERSION, frac_inside=0.9, mask_dice=v["dice"],
+                     mask_inferior_shortfall_mm=v["inferior_shortfall_mm"]) for k, v in out.items()]
+        M.qc_flags(rows)
+        self.assertEqual({r["patient"]: r["flags"] for r in rows},
+                         {"same": [], "inferior25": ["mask_dice", "mask_inferior_shortfall"], "short2": []})
+        # R moves the PET mask: PET_mni(x) = PETproc(R x), so R = T(-10 z) shows the mask 10 mm higher
+        out = M.mask_agreement(os.path.join(self.tmp, "same.nii.gz"), M._trans([0, 0, -10.0]), np.eye(4), t1, taff)
+        self.assertAlmostEqual(out["inferior_shortfall_mm"], 10.0, delta=0.6)
+
+    def test_recipe1_output_dir_refused(self):
+        """`pet` never writes into a folder holding recipe-1 outputs (the running ANTs job reads it), with or
+        without --overwrite; nothing in it changes."""
+        self.pet()
+        self.make_recipe1(self.out)
+        before = self.tree(self.out)
+        self.calls[:] = []
+        for extra in ((), ("--overwrite",), ("--overwrite", "--patients", self.PIDS[0])):
+            rc, out, err = self.pet(*extra)
+            self.assertEqual(rc, 2, out + err)
+            self.assertIn("recipe-1 code", err)
+            self.assertIn("NEW --out-dir", err)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.tree(self.out), before)
+        self.assertEqual(M.legacy_outputs(self.out), list(self.PIDS))
+        # --check-only is still allowed there (writes qc.json only) and records recipe_version 1
+        rc, out, err = self.pet("--check-only", "--overwrite", "--patients", self.PIDS[0])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("1 rechecked", out)
+        self.assertEqual(self.qc_of(self.PIDS[0])["recipe_version"], 1)
+        after = self.tree(self.out)
+        self.assertEqual({k for k in after if after[k] != before[k]}, {os.path.join(self.PIDS[0] + "_PET", "qc.json")})
+
+    def test_reference_dir_compared_and_read_only(self):
+        self.pet()
+        self.make_recipe1(self.out)
+        ref = self.out
+        before = self.tree(ref)
+        pid0 = self.PIDS[0]
+
+        def ants(spec, threads, ants_bin):
+            R = self.s[spec["patient"]]["R"]
+            return M.fake_ants(R @ M._trans([2.5, 0, 0]) if spec["patient"] == pid0 else R)(spec, threads, ants_bin)
+
+        M.ants_register = ants
+        rc, out, err = self.pet_to(self.new, "--reference-dir", ref)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.tree(ref), before)                                # reference untouched
+        q0 = _json(os.path.join(self.new, pid0 + "_PET", "qc.json"))
+        q1 = _json(os.path.join(self.new, self.PIDS[1] + "_PET", "qc.json"))
+        self.assertAlmostEqual(q0["reference_change_mean_mm"], 2.5, places=6)
+        self.assertAlmostEqual(q1["reference_change_mean_mm"], 0.0, places=6)
+        self.assertEqual((q0["reference_recipe_version"], q0["reference_dir"]), (1, os.path.join(ref, pid0 + "_PET")))
+        self.assertEqual(q1["reference_residual_cr_mean_mm"], q1["residual_cr_mean_mm"])  # same R -> same measure
+        rc, out, _ = quiet(M.main, ["qc", "--pet-mni", self.new, "--no-png"])
+        s = _json(os.path.join(self.new, "_qc", "summary.json"))
+        self.assertEqual(s["reference"]["n_compared"], 2)
+        self.assertEqual(list(s["reference"]["changed_gt_2mm"]), [pid0])
+        self.assertIn("CHANGED %s: 2.50 mm" % pid0, out)
+        self.assertEqual(self.tree(ref), before)
+        # the reference can never be the output
+        rc, _, err = self.pet_to(ref, "--reference-dir", ref, "--check-only")
+        self.assertEqual(rc, 2)
+        self.assertIn("read only", err)
+        rc, _, err = self.pet_to(self.new, "--reference-dir", os.path.join(self.tmp, "nope"))
+        self.assertEqual(rc, 2)
+
+    def test_pet_copy_option_flagged_only(self):
+        """Option 'flagged only': re-register a subset into the new folder, copy the rest unchanged, QC all."""
+        self.pet()
+        self.make_recipe1(self.out)
+        for pid in self.PIDS:
+            self.make_legacy_qc(pid)                                          # like the real recipe-1 dataset
+        ref = self.out
+        before = self.tree(ref)
+        fixed, kept = self.PIDS
+        rc, out, err = self.pet_to(self.new, "--patients", fixed, "--reference-dir", ref)
+        self.assertEqual(rc, 0, out + err)
+        rc, out, err = quiet(M.main, ["pet-copy", "--reference-dir", ref, "--out-dir", self.new, "--exclude", fixed])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("1 copied, 0 already completed in the output kept, 1 excluded", out)
+        for f in M.COPY_FILES:
+            with open(os.path.join(ref, kept + "_PET", f), "rb") as a, open(os.path.join(self.new, kept + "_PET", f),
+                                                                             "rb") as b:
+                self.assertEqual(a.read(), b.read(), f)
+        meta = _json(os.path.join(self.new, kept + "_PET", "meta.json"))
+        self.assertEqual(meta["recipe"]["version"], 1)
+        self.assertEqual(meta["recipe"]["copied_from"], os.path.abspath(os.path.join(ref, kept + "_PET")))
+        self.assertEqual(meta["row"]["dataset"], "pet_mni_v2")
+        self.assertEqual(_json(os.path.join(self.new, fixed + "_PET", "meta.json"))["recipe"]["version"],
+                         M.RECIPE_VERSION)
+        # excluded patients are never copied, even when they are missing in the output
+        shutil.rmtree(os.path.join(self.new, fixed + "_PET"))
+        rc, out, _ = quiet(M.main, ["pet-copy", "--reference-dir", ref, "--out-dir", self.new, "--exclude", fixed])
+        self.assertIn("0 copied, 1 already completed in the output kept, 1 excluded", out)
+        self.assertFalse(os.path.exists(os.path.join(self.new, fixed + "_PET")))
+        # a folder of copies is not a recipe-1 folder: pet may write into it; QC of all patients records versions
+        rc, out, err = self.pet_to(self.new, "--patients", fixed)
+        self.assertEqual(rc, 0, out + err)
+        rc, out, err = self.pet_to(self.new, "--check-only", "--reference-dir", ref)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("1 rechecked, 1 already qc_version %d kept" % M.QC_VERSION, out)   # the copy's old qc.json
+        rc, out, err = self.pet_to(self.new, "--check-only", "--reference-dir", ref, "--overwrite")
+        self.assertIn("2 rechecked", out)
+        v = {p: _json(os.path.join(self.new, p + "_PET", "qc.json"))["recipe_version"] for p in self.PIDS}
+        self.assertEqual(v, {fixed: M.RECIPE_VERSION, kept: 1})
+        self.assertEqual(self.tree(ref), before)
+        # refusals: same folder, recipe-1 output folder
+        rc, _, _ = quiet(M.main, ["pet-copy", "--reference-dir", ref, "--out-dir", ref])
+        self.assertEqual(rc, 2)
+        rc, _, err = quiet(M.main, ["pet-copy", "--reference-dir", self.new, "--out-dir", ref])
+        self.assertEqual(rc, 2)
+        self.assertIn("recipe-1 code", err)
+        self.assertEqual(self.tree(ref), before)
+
+
+class TestRecipePhantom(unittest.TestCase):
+    """Recipe 1 vs recipe 2 on the head phantom with a misplaced PET SynthStrip mask (8 mm too high, inferior
+    25 mm missing), with the numpy registration stand-in (ANTs is not installed locally; the cluster runs the same
+    check with the real ANTs in `selftest --ants`)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="adni_mni_ph_")
+        cls.r = M.check_recipe_phantom(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_recipe1_fails_recipe2_recovers(self):
+        r = self.r
+        self.assertGreater(r["identity_mm"], 8.0)                             # centroid start is far off
+        self.assertGreater(r["legacy_mm"], M.LEGACY_FAIL_MM)                  # silhouette cost: wrong optimum
+        self.assertLess(r["recipe_mm"], M.RECIPE_TOL_MM)
+        self.assertLess(max(r["head_mm"].values()), 1.0)                      # whole-head MI init
+
+    def test_gate_and_selection_record(self):
+        rec = self.r["record"]
+        self.assertEqual([c["start"] for c in rec["candidates"]], list(M.REFINE_STARTS))
+        for c in rec["candidates"]:
+            if not c["start"].startswith("head_"):
+                self.assertEqual(c["admissible"], c["vs_anchor_mean_mm"] <= M.GATE_MM)
+        chosen = [c for c in rec["candidates"] if c["start"] == rec["chosen_start"]][0]
+        self.assertTrue(chosen["admissible"])
+        self.assertEqual(chosen["cost"], min(c["cost"] for c in rec["candidates"] if c["admissible"]))
+        self.assertTrue(rec["anchor_start"].startswith("head_"))
+
+    def test_cr_residual_recovers_known_offset(self):
+        e = M.check_cr_residual(os.path.join(self.tmp, "cr"))
+        self.assertLess(e["true"], 0.7)
+        self.assertGreater(e["offset_offset_mm"], 3.0)
+        self.assertLess(e["offset"], 1.0)
+
+
+class TestAntsCommands(unittest.TestCase):
+
+    def test_rigid_cmd_init(self):
+        a = M.C.ants_rigid_cmd("/b", "f.nii", "m.nii", "/w/p_", init=1)
+        self.assertEqual(a[a.index("--initial-moving-transform") + 1], "[f.nii,m.nii,1]")
+        a = M.C.ants_rigid_cmd("/b", "f.nii", "m.nii", "/w/p_", init="/w/start.mat", levels="8x4x2",
+                               sigmas="3x2x1vox", fixed_mask="/w/mask.nii.gz")
+        self.assertEqual(a[a.index("--initial-moving-transform") + 1], "/w/start.mat")
+        self.assertEqual(a[a.index("--shrink-factors") + 1], "8x4x2")
+        self.assertEqual(a[a.index("--smoothing-sigmas") + 1], "3x2x1vox")
+        self.assertEqual(a[a.index("--masks") + 1], "[/w/mask.nii.gz,NULL]")
+        self.assertEqual(a[0], "/b/antsRegistration")
+
+    def test_ants_register_spec(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            seen = []
+
+            def runner(argv, log, threads):
+                seen.append((list(argv), log, threads))
+                M.C.write_itk_affine(M._trans([1.0, 2.0, 3.0]), os.path.join(tmp, "x_0GenericAffine.mat"))
+
+            spec = dict(patient="p", stage="head", start="identity", fixed="F", moving="Mv",
+                        prefix=os.path.join(tmp, "x_"), init=os.path.join(tmp, "identity.mat"), fixed_mask=None)
+            spec.update(M.HEAD_SCHEDULE)
+            R = M.ants_register(spec, 3, "", runner=runner)
+            self.assertTrue(np.allclose(R, M._trans([1.0, 2.0, 3.0])))
+            argv, log, threads = seen[0]
+            self.assertEqual((log, threads), (os.path.join(tmp, "x_ants.log"), 3))
+            self.assertNotIn("--masks", argv)
+            self.assertEqual(argv[argv.index("--initial-moving-transform") + 1], os.path.join(tmp, "identity.mat"))
+            self.assertEqual(argv[argv.index("--convergence") + 1], "[1000x500x250,1e-6,10]")
+            self.assertIn("MI[F,Mv,1,32,Regular,0.25]", argv)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestConfig(unittest.TestCase):
@@ -709,7 +1111,8 @@ class TestSlurm(unittest.TestCase):
     def run_dry(self, **env):
         e = {k: v for k, v in os.environ.items()
              if k not in ("STEP", "CHUNK", "PATIENTS", "OVERWRITE", "THREADS", "ANTS_BIN", "SLURM_ARRAY_TASK_ID",
-                          "SLURM_CPUS_PER_TASK", "PROCESSED", "MANIFESTS", "REPO", "PROJ", "SIF")}
+                          "SLURM_CPUS_PER_TASK", "PROCESSED", "MANIFESTS", "REPO", "PROJ", "SIF", "PET_DATASET",
+                          "REFERENCE_DATASET", "EXCLUDE", "SKIP_SELFTEST")}
         e.update(BGR_DRY_RUN="1", PROJ="/p")
         e.update(env)
         return subprocess.run([BASH, SLURM], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -725,14 +1128,18 @@ class TestSlurm(unittest.TestCase):
                      "/p/brain-group-rad/preprocessing/config_adni_tau_t1_mni.yaml --png flagged" % D,
             "t1-finish": "RUN t1-finish: python scripts/adni_tau_mni.py t1-finish --t1-processed %s/adni_tau_t1 "
                          "--t1-mni %s/adni_tau_t1_mni" % (D, D),
-            "pet": "RUN pet: python scripts/adni_tau_mni.py pet --pet-processed %s/adni_tau_pet --t1-processed "
-                   "%s/adni_tau_t1 --t1-mni %s/adni_tau_t1_mni --out-dir %s/adni_tau_pet_mni --threads 4"
-                   % (D, D, D, D),
+            "selftest": "RUN selftest: python scripts/adni_tau_mni.py selftest --ants --threads 4",
+            "pet": "RUN selftest: python scripts/adni_tau_mni.py selftest --ants --threads 4\n"
+                   "RUN pet: python scripts/adni_tau_mni.py pet --pet-processed %s/adni_tau_pet --t1-processed "
+                   "%s/adni_tau_t1 --t1-mni %s/adni_tau_t1_mni --out-dir %s/adni_tau_pet_mni_v2 --threads 4 "
+                   "--reference-dir %s/adni_tau_pet_mni" % (D, D, D, D, D),
             "pet-check": "RUN pet-check: python scripts/adni_tau_mni.py pet --pet-processed %s/adni_tau_pet "
-                         "--t1-processed %s/adni_tau_t1 --t1-mni %s/adni_tau_t1_mni --out-dir %s/adni_tau_pet_mni "
-                         "--threads 4 --check-only" % (D, D, D, D),
-            "qc": "RUN qc: python scripts/adni_tau_mni.py qc --pet-mni %s/adni_tau_pet_mni --t1-mni %s/adni_tau_t1_mni"
-                  % (D, D),
+                         "--t1-processed %s/adni_tau_t1 --t1-mni %s/adni_tau_t1_mni --out-dir %s/adni_tau_pet_mni_v2 "
+                         "--threads 4 --check-only --reference-dir %s/adni_tau_pet_mni" % (D, D, D, D, D),
+            "pet-copy": "RUN pet-copy: python scripts/adni_tau_mni.py pet-copy --reference-dir %s/adni_tau_pet_mni "
+                        "--out-dir %s/adni_tau_pet_mni_v2" % (D, D),
+            "qc": "RUN qc: python scripts/adni_tau_mni.py qc --pet-mni %s/adni_tau_pet_mni_v2 --t1-mni "
+                  "%s/adni_tau_t1_mni" % (D, D),
         }
         for step, line in want.items():
             with self.subTest(step):
@@ -742,16 +1149,42 @@ class TestSlurm(unittest.TestCase):
 
     @unittest.skipIf(BASH is None, "bash not available")
     def test_dry_run_array_and_options(self):
+        D = "/p/data/processed"
         r = self.run_dry(STEP="pet", SLURM_ARRAY_TASK_ID="1")
-        self.assertTrue(r.stdout.strip().endswith("--threads 4 --start 51 --end 102"), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith("--threads 4 --reference-dir %s/adni_tau_pet_mni --start 51 --end 102"
+                                                  % D), r.stdout)
         r = self.run_dry(STEP="pet", SLURM_ARRAY_TASK_ID="0", CHUNK="10", SLURM_CPUS_PER_TASK="6", ANTS_BIN="/a",
                          OVERWRITE="1", PATIENTS="001_S_0001 001_S_0002")
-        self.assertTrue(r.stdout.strip().endswith("--threads 6 --ants-bin /a --start 0 --end 10 "
-                                                  "--patients 001_S_0001 001_S_0002 --overwrite"), r.stdout)
+        lines = r.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "RUN selftest: python scripts/adni_tau_mni.py selftest --ants --threads 6 "
+                                   "--ants-bin /a")
+        self.assertTrue(lines[1].endswith("--threads 6 --ants-bin /a --reference-dir %s/adni_tau_pet_mni --start 0 "
+                                          "--end 10 --patients 001_S_0001 001_S_0002 --overwrite" % D), r.stdout)
         r = self.run_dry(STEP="pet-check", SLURM_ARRAY_TASK_ID="3", SLURM_CPUS_PER_TASK="8", ANTS_BIN="/a",
                          OVERWRITE="1")
-        self.assertTrue(r.stdout.strip().endswith("--threads 8 --check-only --ants-bin /a --start 153 --end 204 "
-                                                  "--overwrite"), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith("--threads 8 --check-only --ants-bin /a --reference-dir "
+                                                  "%s/adni_tau_pet_mni --start 153 --end 204 --overwrite" % D),
+                        r.stdout)
+        # SKIP_SELFTEST, other dataset names; a reference equal to the output is dropped
+        r = self.run_dry(STEP="pet", SKIP_SELFTEST="1", PET_DATASET="adni_tau_pet_mni_v3", REFERENCE_DATASET="")
+        self.assertEqual(r.stdout.count("RUN "), 1)
+        self.assertIn("--out-dir %s/adni_tau_pet_mni_v3 --threads 4" % D, r.stdout)
+        self.assertNotIn("--reference-dir", r.stdout)
+        r = self.run_dry(STEP="pet-check", PET_DATASET="adni_tau_pet_mni")
+        self.assertIn("--out-dir %s/adni_tau_pet_mni --threads 4 --check-only" % D, r.stdout)
+        self.assertNotIn("--reference-dir", r.stdout)
+        r = self.run_dry(STEP="qc", PET_DATASET="adni_tau_pet_mni")
+        self.assertIn("--pet-mni %s/adni_tau_pet_mni --t1-mni" % D, r.stdout)
+        r = self.run_dry(STEP="pet-copy", EXCLUDE="023_S_6399 098_S_6534", PATIENTS="x", OVERWRITE="1")
+        self.assertTrue(r.stdout.strip().endswith("--out-dir %s/adni_tau_pet_mni_v2 --exclude 023_S_6399 098_S_6534 "
+                                                  "--patients x --overwrite" % D), r.stdout)
+        for env in ({"STEP": "pet-copy", "REFERENCE_DATASET": ""},
+                    {"STEP": "pet-copy", "PET_DATASET": "adni_tau_pet_mni"},
+                    {"STEP": "pet", "PET_DATASET": "a/b"}, {"STEP": "pet", "REFERENCE_DATASET": "../x"}):
+            with self.subTest(env):
+                r = self.run_dry(**env)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertEqual(r.stdout, "")
         r = self.run_dry(STEP="t1-finish", SLURM_ARRAY_TASK_ID="2")
         self.assertTrue(r.stdout.strip().endswith("--start 102 --end 153"), r.stdout)
         r = self.run_dry(STEP="t1-manifest", SLURM_ARRAY_TASK_ID="2", OVERWRITE="1")

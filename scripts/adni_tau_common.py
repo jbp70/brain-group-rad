@@ -101,11 +101,14 @@ def displacement_stats(m: np.ndarray, points_world: np.ndarray) -> Dict[str, flo
 def ants_rigid_cmd(ants_bin: str, fixed: str, moving: str, prefix: str, init: int, levels: str = "4x2x1",
                    sigmas: str = "2x1x0vox", iters: str = "1000x500x250", threads: int = 1,
                    fixed_mask: Optional[str] = None) -> List[str]:
-    """antsRegistration rigid, Mattes MI. init: 0 = image centres, 1 = centres of mass."""
+    """antsRegistration rigid, Mattes MI. init: 0 = image centres, 1 = centres of mass, or the path of an ITK
+    transform file used as the initial moving transform (antsRegistration collapses it into the output
+    <prefix>0GenericAffine.mat, so the output is the full fixed -> moving map)."""
+    init_arg = init if isinstance(init, str) else "[%s,%s,%d]" % (fixed, moving, init)
     argv = [os.path.join(ants_bin, "antsRegistration") if ants_bin else "antsRegistration",
             "--dimensionality", "3", "--float", "1", "--output", "[%s]" % prefix,
             "--interpolation", "Linear", "--winsorize-image-intensities", "[0.005,0.995]",
-            "--initial-moving-transform", "[%s,%s,%d]" % (fixed, moving, init),
+            "--initial-moving-transform", init_arg,
             "--transform", "Rigid[0.1]",
             "--metric", "MI[%s,%s,1,32,Regular,0.25]" % (fixed, moving),
             "--convergence", "[%s,1e-6,10]" % iters, "--shrink-factors", levels,
