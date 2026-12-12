@@ -20,6 +20,9 @@
 #   t1-finish    labels NN + train18 + .mat check in $PROCESSED/adni_tau_t1_mni (exit 1 if NCC < 0.98)
 #   pet          ANTs rigid PET -> T1 + one resampling -> $PROCESSED/adni_tau_pet_mni (array: CHUNK patients
 #                per task; SLURM_ARRAY_TASK_ID k -> --start k*CHUNK --end (k+1)*CHUNK)
+#   pet-check    pet --check-only: QC_VERSION 2 qc.json for patients the pet step completed (reads meta.json
+#                matrices; writes ONLY qc.json, never image/labels/meta); same array / CHUNK rule as pet;
+#                OVERWRITE=1 rechecks patients whose qc.json is already version 2
 #   qc           $PROCESSED/adni_tau_pet_mni/_qc (qc_summary.csv, summary.json, PNGs, montage)
 # Env: PROJ, REPO (default $PROJ/brain-group-rad; use the frozen code copy), SIF, PROCESSED, MANIFESTS,
 # CHUNK (51), PATIENTS (ids, space separated), OVERWRITE=1, THREADS (default SLURM_CPUS_PER_TASK),
@@ -34,6 +37,8 @@
 #   P2 REPO=$C STEP=t1-qc sbatch --time=00:30:00 slurm/adni_tau_mni.sh                             minutes
 #   P3 REPO=$C STEP=t1-finish sbatch --time=02:00:00 slurm/adni_tau_mni.sh                         ~10-20 s per patient
 #   P4 REPO=$C STEP=pet sbatch --array=0-3%2 --time=04:00:00 slurm/adni_tau_mni.sh                 ~2-2.5 h per task
+#   P4c (only to recompute the QC of existing outputs, e.g. after the QC_VERSION 2 fix; no image is written)
+#      REPO=$C STEP=pet-check sbatch --array=0-3%2 --time=04:00:00 slurm/adni_tau_mni.sh           <= P4 per task
 #   P5 REPO=$C STEP=qc sbatch --time=01:00:00 slurm/adni_tau_mni.sh                                ~10 min
 set -uo pipefail
 PROJ=${PROJ:-/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg}
@@ -50,9 +55,9 @@ ANTS_BIN=${ANTS_BIN:-}
 
 case "$CHUNK" in ''|*[!0-9]*) echo "CHUNK must be a positive integer (got '$CHUNK')" >&2; exit 2 ;; esac
 case "$STEP" in
-    t1-manifest|t1-qc|t1-finish|pet|qc) ;;
-    '') echo "STEP is required: t1-manifest | t1-qc | t1-finish | pet | qc" >&2; exit 2 ;;
-    *) echo "unknown STEP '$STEP' (t1-manifest | t1-qc | t1-finish | pet | qc)" >&2; exit 2 ;;
+    t1-manifest|t1-qc|t1-finish|pet|pet-check|qc) ;;
+    '') echo "STEP is required: t1-manifest | t1-qc | t1-finish | pet | pet-check | qc" >&2; exit 2 ;;
+    *) echo "unknown STEP '$STEP' (t1-manifest | t1-qc | t1-finish | pet | pet-check | qc)" >&2; exit 2 ;;
 esac
 
 T1P=$PROCESSED/adni_tau_t1
@@ -60,7 +65,7 @@ T1M=$PROCESSED/adni_tau_t1_mni
 PETP=$PROCESSED/adni_tau_pet
 PETM=$PROCESSED/adni_tau_pet_mni
 SEL=()
-if [ -n "${SLURM_ARRAY_TASK_ID:-}" ] && { [ "$STEP" = "pet" ] || [ "$STEP" = "t1-finish" ]; }; then
+if [ -n "${SLURM_ARRAY_TASK_ID:-}" ] && { [ "$STEP" = "pet" ] || [ "$STEP" = "pet-check" ] || [ "$STEP" = "t1-finish" ]; }; then
     SEL+=(--start "$((SLURM_ARRAY_TASK_ID * CHUNK))" --end "$(((SLURM_ARRAY_TASK_ID + 1) * CHUNK))")
 fi
 # shellcheck disable=SC2206  # PATIENTS is a space separated id list
@@ -72,8 +77,9 @@ case "$STEP" in
     t1-qc) ARGS=(-m preprocessing qc-summary --out-root "$PROCESSED" --dataset adni_tau_t1_mni
                  --config "$REPO/preprocessing/config_adni_tau_t1_mni.yaml" --png flagged) ;;
     t1-finish) ARGS=(scripts/adni_tau_mni.py t1-finish --t1-processed "$T1P" --t1-mni "$T1M" ${SEL[@]+"${SEL[@]}"}) ;;
-    pet) ARGS=(scripts/adni_tau_mni.py pet --pet-processed "$PETP" --t1-processed "$T1P" --t1-mni "$T1M"
+    pet|pet-check) ARGS=(scripts/adni_tau_mni.py pet --pet-processed "$PETP" --t1-processed "$T1P" --t1-mni "$T1M"
                --out-dir "$PETM" --threads "$THREADS")
+         [ "$STEP" = "pet-check" ] && ARGS+=(--check-only)
          [ -n "$ANTS_BIN" ] && ARGS+=(--ants-bin "$ANTS_BIN")
          ARGS+=(${SEL[@]+"${SEL[@]}"}) ;;
     qc) ARGS=(scripts/adni_tau_mni.py qc --pet-mni "$PETM" --t1-mni "$T1M")
