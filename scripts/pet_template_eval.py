@@ -25,7 +25,9 @@ Stages (python scripts/pet_template_eval.py <stage> --proj P [--spec JSON] ...):
                Before the first part of a method x modality (not identity) a convention gate runs
                `evaluation check-convention` on 2 subjects (-> <eval>/<mod>_<m>/convention.json);
                it must be unambiguous and equal the spec convention (xyz +++ mm), else the parts of
-               that method x modality fail (reported, the stage continues).
+               that method x modality fail (reported, the stage continues). One ambiguity is
+               accepted (gate_accepts): the best is the spec convention with NCC >= 0.999 and the
+               runner-up is its swap-and-negate twin (small, nearly invertible fields: inv ~ -fwd).
   consistency  label-free PET-vs-T1 agreement of each method's pairwise maps: for ordered pairs
                i -> j, u_ij = compose(inv_j, fwd_i) per modality, d_ij = |u_ij^PET - u_ij^T1| (mm)
                over mask_j = labels_synthseg_j > 0 (T1 dataset): mean / median / p95, plus mean
@@ -432,30 +434,73 @@ def cmd_parts(spec, a):
     return 0
 
 
+TWIN_MIN_NCC = 0.999  # best NCC needed to accept an ambiguity that is only the swap-and-negate twin
+
+
+def _is_twin(a, b):
+    """b is a's swap-and-negate twin: same components and units, every sign flipped, swap_roles flipped. For small,
+    nearly exactly invertible fields inv ~ -fwd, so the twin warps almost identically (BrainMorph TPS on T1)."""
+    flip = {"+": "-", "-": "+"}
+    return (a.get("components") == b.get("components") and a.get("units") == b.get("units")
+            and bool(a.get("swap_roles")) != bool(b.get("swap_roles"))
+            and len(a.get("signs", "")) == len(b.get("signs", ""))
+            and all(flip.get(x) == y for x, y in zip(a.get("signs", ""), b.get("signs", ""))))
+
+
+def _conv_key(d):
+    return {k: d.get(k) for k in ("components", "signs", "units", "swap_roles")}
+
+
+def gate_accepts(rec, conv):
+    """(ok, reason) for a check-convention record: unambiguous with best == conv, or ambiguous only because the
+    runner-up is the twin of conv while the best (== conv) has NCC >= TWIN_MIN_NCC and beats identity by > 0.002."""
+    if not rec or _conv_key(rec.get("best") or {}) != _conv_key(conv):
+        return False, "best convention differs from the expected one"
+    if rec.get("unambiguous"):
+        return True, "unambiguous"
+    rk = rec.get("ranking") or []
+    if len(rk) < 2:
+        return False, "ambiguous (ranking missing)"
+    b, c = rk[0], rk[1]
+    if _conv_key(b) != _conv_key(conv):
+        return False, "ambiguous (ranking[0] is not the expected convention)"
+    if not _is_twin(b, c):
+        return False, "ambiguous (runner-up %s is not the swap-and-negate twin)" % _conv_key(c)
+    if float(b.get("ncc", 0)) < TWIN_MIN_NCC or float(b.get("ncc", 0)) <= float(rec.get("identity_ncc", 1)) + 0.002:
+        return False, "ambiguous (best NCC %.4f < %.3f or not above identity %.4f + 0.002)" % (
+            float(b.get("ncc", 0)), TWIN_MIN_NCC, float(rec.get("identity_ncc", 1)))
+    return True, "accepted: runner-up is the swap-and-negate twin (best NCC %.4f, twin %.4f, identity %.4f)" % (
+        float(b["ncc"]), float(c.get("ncc", 0)), float(rec.get("identity_ncc", 0)))
+
+
+def _read_rec(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def _gate(g, dry):
     """True when the convention gate passes (an earlier passing convention.json is reused)."""
     if dry:
         print("GATE %s: python -m evaluation %s" % (g["key"], _q(g["argv"])))
         return True
     if os.path.isfile(g["out"]):
-        try:
-            with open(g["out"]) as f:
-                rec = json.load(f)
-            if rec.get("unambiguous") and rec.get("best") == g["conv"]:
-                print("=== gate %s: passed earlier (%s)" % (g["key"], g["out"]))
-                return True
-        except ValueError:
-            pass
+        ok, why = gate_accepts(_read_rec(g["out"]), g["conv"])
+        if ok:
+            print("=== gate %s: passed earlier (%s; %s)" % (g["key"], g["out"], why))
+            return True
+        os.remove(g["out"])  # a stale failing record must not be read after a crashed re-check
     os.makedirs(os.path.dirname(g["out"]), exist_ok=True)
     print("=== gate %s %s: python -m evaluation %s" % (g["key"], time.strftime("%H:%M:%S"), _q(g["argv"])), flush=True)
     rc = _call(EV.main, g["argv"])
-    best = None
-    if os.path.isfile(g["out"]):
-        with open(g["out"]) as f:
-            best = json.load(f).get("best")
-    ok = rc == 0 and best == g["conv"]
-    print("=== gate %s: %s (rc %s, best %s, expected %s)" % (g["key"], "PASS" if ok else "FAIL", rc, best, g["conv"]),
-          flush=True)
+    rec = _read_rec(g["out"])
+    best = rec.get("best") if rec else None
+    ok, why = gate_accepts(rec, g["conv"])
+    ok = ok and rc in (0, 2)  # rc 2 = check-convention's AMBIGUOUS exit; other codes are errors
+    print("=== gate %s: %s (rc %s, best %s, expected %s; %s)" % (g["key"], "PASS" if ok else "FAIL", rc, best,
+                                                                 g["conv"], why), flush=True)
     return ok
 
 

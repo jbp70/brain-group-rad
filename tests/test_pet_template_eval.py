@@ -332,6 +332,73 @@ class TestSpec(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ============================================================================ convention gate
+def _cv(components="xyz", signs="+++", swap=False, ncc=None):
+    d = {"components": components, "signs": signs, "units": "mm", "swap_roles": swap}
+    if ncc is not None:
+        d["ncc"] = ncc
+    return d
+
+
+class TestGateAccepts(unittest.TestCase):
+    """The t1_brainmorph case (job 10772629): best xyz +++ mm NCC 1.0000, runner-up its twin xyz --- swap 0.9998."""
+    EXP = _cv()
+
+    def rec(self, ranking, unambiguous=False, identity=0.8902, best=None):
+        return {"identity_ncc": identity, "ranking": ranking, "best": best or _conv_key(ranking[0]),
+                "unambiguous": unambiguous}
+
+    def test_twin_accepted(self):
+        r = self.rec([_cv(ncc=1.0), _cv(signs="---", swap=True, ncc=0.9998), _cv("xzy", "-++", True, 0.9241)])
+        ok, why = PTE.gate_accepts(r, self.EXP)
+        self.assertTrue(ok, why)
+        self.assertIn("twin", why)
+
+    def test_unambiguous_still_accepted(self):
+        r = self.rec([_cv(ncc=0.99), _cv(signs="--+", ncc=0.9)], unambiguous=True)
+        self.assertTrue(PTE.gate_accepts(r, self.EXP)[0])
+
+    def test_rejections(self):
+        twin = _cv(signs="---", swap=True, ncc=0.9998)
+        cases = {
+            "runner-up not the twin": [_cv(ncc=1.0), _cv(signs="--+", swap=True, ncc=0.9998)],
+            "twin without the role swap": [_cv(ncc=1.0), _cv(signs="---", swap=False, ncc=0.9998)],
+            "other components": [_cv(ncc=1.0), _cv("yxz", "---", True, 0.9998)],
+            "best below 0.999": [_cv(ncc=0.998), twin],
+            "best is the twin": [_cv(signs="---", swap=True, ncc=1.0), _cv(ncc=0.9998)],
+        }
+        for name, rk in cases.items():
+            self.assertFalse(PTE.gate_accepts(self.rec(rk), self.EXP)[0], name)
+        self.assertFalse(PTE.gate_accepts(self.rec([_cv(ncc=0.9995), twin], identity=0.999), self.EXP)[0],
+                         "best not above identity")
+        self.assertFalse(PTE.gate_accepts(None, self.EXP)[0])
+        self.assertFalse(PTE.gate_accepts(self.rec([_cv(ncc=1.0)]), self.EXP)[0], "ranking too short")
+
+    def test_gate_reuses_twin_record_and_drops_failing_one(self):
+        tmp = tempfile.mkdtemp(prefix="pte_gate_")
+        try:
+            out = os.path.join(tmp, "convention.json")
+            g = {"key": "t1_bm", "conv": dict(self.EXP), "out": out, "argv": ["check-convention", "--bogus"]}
+            with open(out, "w") as f:
+                json.dump(self.rec([_cv(ncc=1.0), _cv(signs="---", swap=True, ncc=0.9998)]), f)
+            rc, txt, _ = quiet(lambda: 0 if PTE._gate(g, False) else 1)
+            self.assertEqual(rc, 0)
+            self.assertIn("passed earlier", txt)
+            # a failing record is removed before the re-check; a re-check that crashes (bad argv) fails the gate
+            with open(out, "w") as f:
+                json.dump(self.rec([_cv(ncc=1.0), _cv(signs="--+", ncc=0.9998)]), f)
+            rc, txt, _ = quiet(lambda: 0 if PTE._gate(g, False) else 1)
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL", txt)
+            self.assertFalse(os.path.exists(out))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _conv_key(d):
+    return {k: d.get(k) for k in ("components", "signs", "units", "swap_roles")}
+
+
 # ============================================================================ subset
 class TestSubset(unittest.TestCase):
 
