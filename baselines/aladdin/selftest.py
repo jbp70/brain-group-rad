@@ -18,6 +18,12 @@ Groups (``--groups g1,g2``, default all):
               the true fields): file layout, moved vs atlas, `python -m evaluation check-convention`
               == xyz +++ mm unswapped (unambiguous), `evaluation run --pairs 2 --forward-metrics`;
               then predict_aladdin.main with the tiny trained checkpoint (real network path).
+  finetune    finetune_aladdin.main on 6 synthetic processed subjects whose label files are
+              unreadable, from the tiny trained checkpoint: --iters 0 == source network / atlas /
+              Adam exactly; 1 iteration == a hand-made step from the source; 60 iterations with 60
+              atlas updates (every one moves the atlas) open no label file (reads recorded);
+              monitor records; the fine-tuned checkpoint runs in predict_aladdin.main; options
+              (--adam-state fresh, --lr) and refusals (existing output, iters % K, grid).
 
     python baselines/aladdin/selftest.py --device cpu [--aladdin-dir <clone>] [--groups convention,losses]
 Prints one PASS/FAIL line per check and 'SELF-TEST PASSED' (exit 0) or 'SELF-TEST FAILED' (exit 1).
@@ -44,7 +50,7 @@ if REPO not in sys.path:
 from evaluation import fields as F  # noqa: E402
 from baselines.aladdin import convert as C  # noqa: E402
 
-GROUPS = ("convention", "losses", "upstream", "train", "predict")
+GROUPS = ("convention", "losses", "upstream", "train", "predict", "finetune")
 SHAPE = (32, 48, 32)  # divisible by 16 (four stride-2 levels)
 TRAIN_ARGS = ["--shape", "32x48x32", "--iters-per-atlas-update", "3", "--atlas-updates", "4",
               "--val-every-updates", "2", "--ckpt-every-updates", "1", "--num-workers", "0"]
@@ -595,8 +601,188 @@ def group_predict(chk, device="cpu", tmp=None, **_):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def _record_reads(paths):
+    """Append every path opened through builtins.open / os.open / nibabel.load / numpy.load to
+    ``paths`` while active (gzip and torch.load go through builtins.open)."""
+    import builtins
+    import nibabel as nib
+    saved = (builtins.open, os.open, nib.load, np.load)
+
+    def wrap(fn):
+        def inner(file, *a, **k):
+            paths.append(os.fspath(file) if isinstance(file, (str, bytes, os.PathLike)) else repr(file))
+            return fn(file, *a, **k)
+        return inner
+
+    builtins.open, os.open, nib.load, np.load = (wrap(f) for f in saved)
+    try:
+        yield paths
+    finally:
+        builtins.open, os.open, nib.load, np.load = saved
+
+
+def _write_group(root, rng, n, shape, labels_garbage):
+    """Processed folders <root>/F<i>_T1w/{image.nii.gz, labels_dkt31aseg.nii.gz}; labels are
+    unreadable bytes when ``labels_garbage`` (any read would raise)."""
+    import nibabel as nib
+    for i in range(n):
+        d = os.path.join(root, "F%d_T1w" % i)
+        os.makedirs(d, exist_ok=True)
+        img, lab = brain_like(rng, shape)
+        nib.save(nib.Nifti1Image(img, np.eye(4)), os.path.join(d, "image.nii.gz"))
+        lp = os.path.join(d, "labels_dkt31aseg.nii.gz")
+        if labels_garbage:
+            with open(lp, "wb") as f:
+                f.write(b"not a nifti file: fine-tuning must never read labels\n")
+        else:
+            nib.save(nib.Nifti1Image(lab.astype(np.int32), np.eye(4)), lp)
+
+
+def group_finetune(chk, device="cpu", tmp=None, **_):
+    import nibabel as nib
+    torch, core = _torch()
+    from baselines.aladdin import finetune_aladdin as FT
+    from baselines.aladdin import predict_aladdin as P
+    from baselines.aladdin import data as D
+    from baselines.aladdin import train_aladdin
+    own = tmp is None
+    tmp = tmp or tempfile.mkdtemp(prefix="aladdin_selftest_ft_")
+    nthreads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    quiet = contextlib.ExitStack
+    try:
+        rng = np.random.RandomState(5)
+        src = tiny_checkpoint(os.path.join(tmp, "tiny"), device)
+        sck = core.load_ckpt(src)
+        proc = os.path.join(tmp, "group")
+        _write_group(proc, rng, 6, SHAPE, labels_garbage=True)
+        base = ["--ckpt", src, "--processed-dir", proc, "--device", device]
+
+        def ft(out, *extra):
+            with quiet() as st:
+                dn = st.enter_context(open(os.devnull, "w"))
+                st.enter_context(contextlib.redirect_stdout(dn))
+                st.enter_context(contextlib.redirect_stderr(dn))
+                return FT.main(base + ["--out", out] + list(extra))
+
+        # (a) 0 iterations: the saved checkpoint IS the source network, atlas and Adam state
+        o0 = os.path.join(tmp, "ft0")
+        rc = ft(o0, "--iters", "0")
+        c0 = core.load_ckpt(os.path.join(o0, "ckpt", "last.pt")) if rc == 0 else {}
+        d = (_state_equal(c0.get("model"), sck["model"]), _state_equal(c0["atlas"]["atlas"], sck["atlas"]["atlas"])
+             if c0 else float("inf"), _state_equal(c0.get("adam"), sck["adam"]))
+        chk("finetune --iters 0: checkpoint == source network, atlas, Adam state (exact)", rc == 0 and max(d) == 0.0,
+            "rc %s, max diff model %.1e atlas %.1e adam %.1e" % ((rc,) + d))
+        fs = (c0.get("finetune") or {}).get("settings", {})
+        scfg = sck["config"]["args"]
+        chk("finetune: settings taken from the source run (lr, atlas lr/smooth, batch, loss weights)",
+            c0 and (fs.get("lr"), fs.get("atlas_lr"), fs.get("atlas_smooth"), fs.get("batch_size"),
+                    fs.get("deterministic")) == (scfg["lr"], scfg["atlas_lr"], scfg["atlas_smooth"], scfg["batch_size"],
+                                                 scfg["deterministic"]) and c0["loss_config"] == sck["loss_config"],
+            "%s %s" % (fs, c0.get("loss_config") if c0 else None))
+        # (b) one iteration + one atlas update == the same step done by hand from the source checkpoint
+        o1 = os.path.join(tmp, "ft1")
+        rc = ft(o1, "--iters", "1", "--iters-per-atlas-update", "1", "--monitor-every-updates", "0")
+        c1 = core.load_ckpt(os.path.join(o1, "ckpt", "last.pt")) if rc == 0 else {}
+        train_aladdin.seed_everything(2021, scfg["deterministic"])
+        model = core.build_model(SHAPE, device)
+        model.load_state_dict(sck["model"])
+        model.train()
+        adam = torch.optim.Adam(model.parameters(), lr=scfg["lr"])
+        adam.load_state_dict(sck["adam"])
+        scaler = core.grad_scaler(False)
+        atl = core.AtlasState(sck["atlas"]["atlas"][0, 0].numpy(), scfg["atlas_lr"], device)
+        cfg = core.LossConfig(**sck["loss_config"])
+        names = sorted(n for n in os.listdir(proc) if os.path.isfile(os.path.join(proc, n, "image.nii.gz")))
+        idx = D.ResumableSampler(len(names), 2, 2021).order(0)[:2]
+        x = torch.from_numpy(np.ascontiguousarray(np.stack([np.asarray(nib.load(os.path.join(
+            proc, names[i], "image.nii.gz")).dataobj, np.float32) for i in idx])[:, None])).to(device)
+        train_aladdin.train_step(model, atl, x, cfg, adam, scaler, False)
+        atl.update(scfg["atlas_smooth"], 1)
+        d1 = (_state_equal(c1.get("model"), model.state_dict()), _state_equal(c1["atlas"]["atlas"], atl.state_dict()["atlas"])
+              if c1 else float("inf"), _state_equal(c1.get("adam"), adam.state_dict()))
+        chk("finetune --iters 1: == one hand-made step from the source (model, atlas, Adam)", rc == 0 and max(d1) <= 1e-6,
+            "rc %s, max diff model %.1e atlas %.1e adam %.1e" % ((rc,) + d1))
+        # (c) 60 iterations, atlas update every iteration (60 updates), every opened path recorded
+        o60 = os.path.join(tmp, "ft60")
+        opened = []
+        with _record_reads(opened):
+            rc = ft(o60, "--iters", "60", "--iters-per-atlas-update", "1", "--monitor-every-updates", "20")
+        lab_reads = [p for p in opened if "labels" in os.path.basename(str(p))]
+        img_reads = [p for p in opened if str(p).endswith("image.nii.gz")]
+        chk("finetune 60 iterations / 60 atlas updates exit 0, done.json written",
+            rc == 0 and os.path.isfile(os.path.join(o60, "done.json")), "rc %s" % rc)
+        chk("finetune: no label file opened (open / os.open / nib.load / np.load recorded)",
+            not lab_reads and len(set(img_reads)) == 6, "%d label reads, %d distinct images read, %d paths"
+            % (len(lab_reads), len(set(img_reads)), len(opened)))
+        c60 = core.load_ckpt(os.path.join(o60, "ckpt", "last.pt")) if rc == 0 else {}
+        recs = []
+        if rc == 0:
+            with open(os.path.join(o60, "metrics.jsonl")) as f:
+                recs = [json.loads(ln) for ln in f]
+        at = [r for r in recs if r.get("type") == "atlas"]
+        mon = [r for r in recs if r.get("type") == "monitor"]
+        chk("finetune: 60 atlas updates, every one moves the atlas (delta_rms > 0)",
+            len(at) == 60 and all(r["delta_rms"] > 0 for r in at) and c60 and c60["atlas_updates"] == 60 and
+            c60["iteration"] == 60, "%d updates, min delta_rms %.3g" % (len(at), min([r["delta_rms"] for r in at] or [0])))
+        if c60:
+            dch = float((c60["atlas"]["atlas"].double() - sck["atlas"]["atlas"].double()).abs().max())
+            dnet = _state_equal(c60["model"], sck["model"])
+        else:
+            dch = dnet = 0.0
+        chk("finetune: atlas and network changed from the source", dch > 1e-6 and dnet > 1e-8,
+            "atlas max |change| %.3g, network max |change| %.3g" % (dch, dnet))
+        chk("finetune: label-free monitor records at updates 0, 20, 40, 60, finite NCC",
+            [r["atlas_update"] for r in mon] == [0, 20, 40, 60] and all(np.isfinite(r["ncc"]) for r in mon),
+            ["%.4f" % r["ncc"] for r in mon])
+        chk("finetune: atlas snapshots 0000 (= source) and 0060, atlas_final == checkpoint atlas",
+            c60 and np.array_equal(np.asarray(nib.load(os.path.join(o60, "atlas", "atlas_update_0000.nii.gz")).dataobj),
+                                   sck["atlas"]["atlas"][0, 0].numpy()) and
+            os.path.isfile(os.path.join(o60, "atlas", "atlas_update_0060.nii.gz")) and
+            np.array_equal(np.asarray(nib.load(os.path.join(o60, "atlas_final.nii.gz")).dataobj),
+                           c60["atlas"]["atlas"][0, 0].numpy()), "")
+        # (d) the fine-tuned checkpoint through predict_aladdin.main (now with readable labels)
+        _write_group(proc, np.random.RandomState(5), 6, SHAPE, labels_garbage=False)
+        po = os.path.join(tmp, "pred_ft")
+        with open(os.devnull, "w") as dn, contextlib.redirect_stdout(dn):
+            rc = P.main(["--ckpt", os.path.join(o60, "ckpt", "last.pt"), "--processed-dir", proc, "--out", po,
+                         "--device", device])
+        ri = _load_json(os.path.join(po, "run_info.json"))
+        want, have = _layout(po, ["F%d_T1w" % i for i in range(6)])
+        chk("finetune -> predict_aladdin.main: exit 0, full layout, atlas == fine-tuned atlas",
+            rc == 0 and want == have and c60 and
+            np.array_equal(np.asarray(nib.load(os.path.join(po, "atlas.nii.gz")).dataobj),
+                           c60["atlas"]["atlas"][0, 0].numpy()) and ri.get("iteration") == 60 and
+            not ri.get("warnings"), "rc %s, %d files, iteration %s, warnings %s"
+            % (rc, len(have), ri.get("iteration"), ri.get("warnings")))
+        # (e) options and refusals
+        of = os.path.join(tmp, "ft_fresh")
+        rc = ft(of, "--iters", "0", "--adam-state", "fresh", "--lr", "3e-5")
+        cf = core.load_ckpt(os.path.join(of, "ckpt", "last.pt")) if rc == 0 else {}
+        chk("finetune --adam-state fresh --lr 3e-5: empty Adam state, lr 3e-5",
+            cf and not cf["adam"]["state"] and [g["lr"] for g in cf["adam"]["param_groups"]] == [3e-5],
+            "rc %s" % rc)
+        rcs = (ft(o60, "--iters", "0"), ft(os.path.join(tmp, "ft_bad_k"), "--iters", "10"))
+        bad = os.path.join(tmp, "group_bad")
+        _write_group(bad, rng, 2, (32, 48, 30), labels_garbage=True)
+        ob = os.path.join(tmp, "ft_bad_grid")
+        with quiet() as st:
+            dn = st.enter_context(open(os.devnull, "w"))
+            st.enter_context(contextlib.redirect_stdout(dn))
+            st.enter_context(contextlib.redirect_stderr(dn))
+            rcb = FT.main(["--ckpt", src, "--processed-dir", bad, "--out", ob, "--device", device, "--iters", "0"])
+        chk("finetune refuses: existing output, --iters not a multiple of K, grid != checkpoint (exit 2, nothing written)",
+            rcs == (2, 2) and rcb == 2 and not os.path.exists(ob) and not os.path.exists(os.path.join(tmp, "ft_bad_k")),
+            "rc %s %s %s" % (rcs + (rcb,)))
+    finally:
+        torch.set_num_threads(nthreads)
+        if own:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 GROUP_FN = {"convention": group_convention, "losses": group_losses, "upstream": group_upstream,
-            "train": group_train, "predict": group_predict}
+            "train": group_train, "predict": group_predict, "finetune": group_finetune}
 
 
 def run_groups(groups=GROUPS, device="cpu", aladdin_dir=None):

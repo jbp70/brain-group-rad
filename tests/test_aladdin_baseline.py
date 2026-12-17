@@ -26,6 +26,7 @@ HAS_TORCH = importlib.util.find_spec("torch") is not None
 SLURM_SCRIPTS = (("aladdin_memory.sh", "rtx8000", True),
                  ("aladdin_train.sh", "rtx8000", True),
                  ("aladdin_mindboggle.sh", "rtx8000", True),
+                 ("aladdin_finetune.sh", "rtx8000", True),
                  ("aladdin_eval.sh", "basic", False))
 
 
@@ -185,6 +186,58 @@ class TestEvalDryRun(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+@unittest.skipIf(BASH is None, "bash not available")
+class TestFinetuneDryRun(unittest.TestCase):
+    """BGR_DRY_RUN=1 PROJ=<tmp> bash slurm/aladdin_finetune.sh prints the planned runs, writes nothing,
+    and refuses an existing output folder."""
+
+    ENV_KEYS = ("SRC_RUN", "SRC_CKPT", "RUN_NAME", "OUT", "PROCESSED", "SUBJECTS_FILE", "MAX_SUBJECTS", "ITERS", "K",
+                "SKIP_SELFTEST", "EXTRA", "REPO", "SIF")
+
+    def _run(self, proj, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in self.ENV_KEYS}
+        env.update(BGR_DRY_RUN="1", PROJ=proj)
+        env.update(extra)
+        return subprocess.run([BASH, os.path.join(REPO, "slurm", "aladdin_finetune.sh")], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, env=env)
+
+    def test_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="aladdin_ft_dry_")
+        try:
+            r = self._run(tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            runs = [ln for ln in r.stdout.splitlines() if ln.startswith("RUN ")]
+            self.assertEqual(len(runs), 2, r.stdout)
+            self.assertIn("selftest.py --device cpu --groups finetune", runs[0])
+            want = ("baselines/aladdin/finetune_aladdin.py --ckpt %s/results/aladdin/aladdin_lumir_ncc/ckpt/last.pt "
+                    "--processed-dir %s/data/processed/mindboggle --out %s/results/aladdin/aladdin_lumir_ncc_ft_mindboggle "
+                    "--iters 1500 --iters-per-atlas-update 25 --device cuda" % (tmp, tmp, tmp))
+            self.assertTrue(runs[1].endswith(want), runs[1])
+            r = self._run(tmp, SKIP_SELFTEST="1", ITERS="50", MAX_SUBJECTS="8", EXTRA="--adam-state fresh",
+                          RUN_NAME="x_smoke")
+            runs = [ln for ln in r.stdout.splitlines() if ln.startswith("RUN ")]
+            self.assertEqual(len(runs), 1, r.stdout)
+            self.assertIn("--out %s/results/aladdin/x_smoke --iters 50 " % tmp, runs[0])
+            self.assertTrue(runs[0].endswith("--max-subjects 8 --adam-state fresh"), runs[0])
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_refuses_existing_output(self):
+        tmp = tempfile.mkdtemp(prefix="aladdin_ft_dry_")
+        try:
+            out = os.path.join(tmp, "results", "aladdin", "aladdin_lumir_ncc_ft_mindboggle")
+            os.makedirs(out)
+            r = self._run(tmp)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("refusing to overwrite", r.stderr)
+            self.assertEqual(os.listdir(out), [])
+            for k, v in (("ITERS", "abc"), ("K", "0")):
+                self.assertEqual(self._run(tmp, RUN_NAME="new", **{k: v}).returncode, 2, k)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
 class TestSelftest(unittest.TestCase):
 
@@ -208,6 +261,19 @@ class TestSelftest(unittest.TestCase):
 
     def test_predict(self):
         self._run("predict")
+
+    def test_finetune(self):
+        self._run("finetune")
+
+    def test_finetune_defaults(self):
+        from baselines.aladdin import finetune_aladdin
+        a = finetune_aladdin.build_parser().parse_args(["--ckpt", "c", "--processed-dir", "p", "--out", "o"])
+        self.assertEqual((a.iters, a.iters_per_atlas_update, a.adam_state, a.seed, a.monitor_every_updates,
+                          a.monitor_max), (1500, 25, "reuse", 2021, 10, 16))
+        # None = taken from the source checkpoint's run
+        for k in ("lr", "atlas_lr", "atlas_smooth", "sim_loss", "sim_factor", "reg_factor", "image_pair_sim_factor",
+                  "atlas_pair_sim_factor", "batch_size", "deterministic", "amp", "grad_ckpt"):
+            self.assertIsNone(getattr(a, k), k)
 
     def test_train_defaults(self):
         from baselines.aladdin import train_aladdin
