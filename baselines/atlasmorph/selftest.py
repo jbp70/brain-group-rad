@@ -22,6 +22,13 @@ Groups (``--groups g1,g2``, default all):
   train       tiny training on a fake npy export: straight run, --max-iters + resume == uninterrupted
               (every checkpoint variable), template / label template / MeanStream changed, val
               records, atlas files, config-mismatch refusal, --seg-weight 0, probe JSON.
+  predict     4 synthetic subjects = SpatialTransformer(brain-like template, pos_i) from known SVFs
+              (~3 vox) with nearest-warped labels; predict_atlasmorph.run with the true fields: file
+              layout, inv / fwd files == known pos / neg flows, atlas == template, moved vs template
+              NCC, VoxelMorph moved vs scipy warp, evaluation check-convention (best xyz +++ mm,
+              unswapped, unambiguous), evaluation run --pairs 2 --forward-metrics (forward_lncc);
+              then the tiny trained checkpoint through predict_atlasmorph.main (same layout, template
+              restored, training-affine WARNING) and a refused grid mismatch (exit 2).
 
     python baselines/atlasmorph/selftest.py --device cpu [--upstream-dir <clones>] [--groups convention,losses]
 Prints one PASS/FAIL/INFO line per check and 'SELF-TEST PASSED' (exit 0) or 'SELF-TEST FAILED' (exit 1).
@@ -49,7 +56,7 @@ from evaluation import fields as F  # noqa: E402
 from baselines.atlasmorph import config as CFG  # noqa: E402
 from baselines.atlasmorph import convert as C  # noqa: E402
 
-GROUPS = ("convention", "losses", "upstream", "train")
+GROUPS = ("convention", "losses", "upstream", "train", "predict")
 SHAPE = (32, 48, 32)  # divisible by 16 (four 2x pooling levels)
 TRAIN_ARGS = ["--shape", "32x48x32", "--batch-size", "2", "--iters", "12", "--val-every", "6", "--ckpt-every", "3",
               "--init-n", "4", "--num-workers", "0"]
@@ -669,8 +676,159 @@ def group_train(chk, device="cpu", tmp=None, **_):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ group predict
+def _ncc(a, b):
+    a = a - a.mean()
+    b = b - b.mean()
+    return float((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum() + 1e-30))
+
+
+def _load_json(path):
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def _layout(out, dirs):
+    want = set(["atlas.nii.gz", "atlas_mean.nii.gz", "atlas_seg.nii.gz", "run_info.json"])
+    for d in dirs:
+        want.update(d + suf for suf in ("_fwd.nii.gz", "_inv.nii.gz", "_moved.nii.gz", "_moved_seg.nii.gz"))
+    have = set(os.listdir(out)) if os.path.isdir(out) else set()
+    return want, have
+
+
+def group_predict(chk, device="cpu", tmp=None, **_):
+    import nibabel as nib
+    tf, core = _tf()
+    from baselines.atlasmorph import predict_atlasmorph as P
+    from baselines.atlasmorph.third_party.voxelmorph_tf import vxm_layers as VXL
+    from evaluation import evaluate as E
+    own = tmp is None
+    tmp = tmp or tempfile.mkdtemp(prefix="atlasmorph_selftest_predict_")
+    try:
+        tf.keras.utils.set_random_seed(4)
+        rng = np.random.RandomState(4)
+        shape = SHAPE
+        model = core.AtlasMorphModel(shape, n_classes=0)
+        atlas0, lab0 = brain_like(rng, shape)
+        model.set_templates(atlas0)
+        st = VXL.SpatialTransformer(interp_method="linear", fill_value=None)
+        proc, out = os.path.join(tmp, "processed"), os.path.join(tmp, "pred")
+        flows = []
+        for i in range(4):
+            v = smooth_field(rng, shape, 3.0)
+            pos_t, neg_t = model.integrate_model(v[None])
+            img = st([tf.constant(atlas0[None, ..., None]), pos_t]).numpy()[0, ..., 0]  # = y_source
+            pos, neg = pos_t.numpy()[0], neg_t.numpy()[0]
+            flows.append((pos, neg))
+            d = os.path.join(proc, "S%d_T1w" % i)
+            os.makedirs(d)
+            nib.save(nib.Nifti1Image(img.astype(np.float32), np.eye(4)), os.path.join(d, "image.nii.gz"))
+            nib.save(nib.Nifti1Image(F.warp(lab0, pos, 0).astype(np.int32), np.eye(4)),
+                     os.path.join(d, "labels_dkt31aseg.nii.gz"))
+
+        def field_fn(i, img):
+            pos, neg = flows[i]
+            mv = st([tf.constant(img[None, ..., None]), tf.constant(neg[None])]).numpy()[0, ..., 0]  # = y_target
+            return pos, neg, mv
+
+        subs = P.find_subjects(proc, "dkt31aseg")
+        info = P.run(subs, out, model, None, field_fn=field_fn, log=lambda *_: None)
+        dirs = [s["dir"] for s in subs]
+        want, have = _layout(out, dirs)
+        chk("predict: files (4 subjects x 4 + atlas, atlas_mean, atlas_seg, run_info.json)", want == have,
+            "%d files, missing %s, extra %s" % (len(have), sorted(want - have), sorted(have - want)))
+        fwd = nib.load(os.path.join(out, "S1_T1w_fwd.nii.gz"))
+        inv = nib.load(os.path.join(out, "S1_T1w_inv.nii.gz"))
+        chk("predict: fwd / inv float32 [X, Y, Z, 3]",
+            fwd.shape == shape + (3,) and inv.shape == shape + (3,) and fwd.get_data_dtype() == np.float32 and
+            inv.get_data_dtype() == np.float32, "%s %s" % (fwd.shape, fwd.get_data_dtype()))
+        e_inv = float(np.abs(np.asarray(inv.dataobj) - flows[1][0]).max())
+        e_fwd = float(np.abs(np.asarray(fwd.dataobj) - flows[1][1]).max())
+        chk("predict: inv file == known pos_flow, fwd file == known neg_flow (mm = vox here)",
+            e_inv < 1e-6 and e_fwd < 1e-6, "max %.1e / %.1e" % (e_inv, e_fwd))
+        at = np.asarray(nib.load(os.path.join(out, "atlas.nii.gz")).dataobj)
+        chk("predict: atlas.nii.gz == template", np.array_equal(at, atlas0.astype(np.float32)), "")
+        nccs = []
+        for d in dirs:
+            mv = np.asarray(nib.load(os.path.join(out, d + "_moved.nii.gz")).dataobj, np.float32)
+            fv = np.asarray(nib.load(os.path.join(out, d + "_fwd.nii.gz")).dataobj, np.float32)
+            m = interior(shape, fv, margin=4)
+            nccs.append(_ncc(mv[m], atlas0[m]))
+        chk("predict: moved_i vs atlas interior NCC > 0.98", min(nccs) > 0.98, "min %.4f" % min(nccs))
+        mx = info["moved_vxm_vs_scipy_max"]
+        chk("predict: moved VoxelMorph (y_target) vs scipy warp (interior) < 1e-4", mx is not None and mx < 1e-4,
+            "max %.2e" % (mx if mx is not None else -1))
+        cj = os.path.join(tmp, "check_convention.json")
+        tpl = os.path.join(out, "{subject_dir}_%s.nii.gz")
+        with open(os.devnull, "w") as dn, contextlib.redirect_stdout(dn):
+            rc = E.main(["check-convention", "--processed-dir", proc, "--n-subjects", "4", "--fwd", tpl % "fwd",
+                         "--inv", tpl % "inv", "--moved", tpl % "moved", "--out", cj])
+        js = _load_json(cj)
+        best = js.get("best", {})
+        rk = js.get("ranking", [{}, {}])
+        chk("predict: check-convention exit 0, best xyz +++ mm unswapped, unambiguous",
+            rc == 0 and js.get("unambiguous") is True and
+            best == {"components": "xyz", "signs": "+++", "units": "mm", "swap_roles": False},
+            "rc %s, best %s, ncc %.4f vs second %.4f, identity %.4f" % (
+                rc, best, rk[0].get("ncc", float("nan")), rk[1].get("ncc", float("nan")),
+                js.get("identity_ncc", float("nan"))))
+        ev = os.path.join(tmp, "eval")
+        with open(os.devnull, "w") as dn, contextlib.redirect_stdout(dn):
+            rc = E.main(["run", "--processed-dir", proc, "--method", "atlasmorph_selftest", "--fwd", tpl % "fwd",
+                         "--inv", tpl % "inv", "--atlas", os.path.join(out, "atlas.nii.gz"),
+                         "--atlas-seg", os.path.join(out, "atlas_seg.nii.gz"), "--components", "xyz",
+                         "--signs", "+++", "--units", "mm", "--pairs", "2", "--forward-metrics", "--out", ev])
+        rows = []
+        if os.path.isfile(os.path.join(ev, "per_subject.csv")):
+            with open(os.path.join(ev, "per_subject.csv")) as f:
+                rows = list(csv.DictReader(f))
+        fl = [float(r["forward_lncc"]) for r in rows if r.get("forward_lncc") not in (None, "")]
+        chk("predict: evaluation run --pairs 2 --forward-metrics exit 0, forward_lncc present",
+            rc == 0 and len(fl) == 4 and all(np.isfinite(fl)), "rc %s, forward_lncc %s" % (
+                rc, ["%.4f" % x for x in fl]))
+        chk("predict: forward_lncc (template warped by inv vs subject) > 0.95", len(fl) == 4 and min(fl) > 0.95,
+            "min %.4f" % (min(fl) if fl else float("nan")))
+        # real network path: the tiny trained checkpoint of the train group through predict_atlasmorph.main
+        ckp = tiny_checkpoint(os.path.join(tmp, "tiny"), device)
+        out2 = os.path.join(tmp, "pred_tiny")
+        with open(os.devnull, "w") as dn, contextlib.redirect_stdout(dn):
+            rc = P.main(["--ckpt", ckp, "--processed-dir", proc, "--out", out2, "--device", device])
+        want, have = _layout(out2, dirs)
+        ri = _load_json(os.path.join(out2, "run_info.json"))
+        chk("predict main (tiny checkpoint, CPU): exit 0 and the same layout", rc == 0 and want == have,
+            "rc %s, %d files" % (rc, len(have)))
+        at2 = np.asarray(nib.load(os.path.join(out2, "atlas.nii.gz")).dataobj, np.float32)
+        fin = np.asarray(nib.load(os.path.join(os.path.dirname(ckp), "atlas_final.nii.gz")).dataobj, np.float32)
+        chk("predict main: atlas.nii.gz == trained template (atlas_final), network from the checkpoint",
+            np.array_equal(at2, fin) and ri.get("network") == "checkpoint" and ri.get("iteration") == 12 and
+            ri.get("n_classes") == CFG.N_CLASSES,
+            "iteration %s, n_classes %s, checkpoint %s" % (ri.get("iteration"), ri.get("n_classes"),
+                                                           os.path.basename(ri.get("checkpoint") or "")))
+        fv2 = np.asarray(nib.load(os.path.join(out2, "S0_T1w_fwd.nii.gz")).dataobj, np.float32)
+        mx2 = ri.get("moved_vxm_vs_scipy_max")
+        chk("predict main: finite fields, moved VoxelMorph vs scipy (interior) < 1e-4",
+            bool(np.all(np.isfinite(fv2))) and mx2 is not None and mx2 < 1e-4,
+            "max %.2e, |fwd| max %.3f vox" % (mx2 if mx2 is not None else -1, float(np.abs(fv2).max())))
+        chk("predict main: affine mismatch vs training affine recorded as WARNING",
+            any("training affine" in w for w in ri.get("warnings", [])), ri.get("warnings"))
+        bad = os.path.join(tmp, "processed_bad", "B0_T1w")
+        os.makedirs(bad)
+        nib.save(nib.Nifti1Image(np.zeros((32, 48, 30), np.float32), np.eye(4)), os.path.join(bad, "image.nii.gz"))
+        out_bad = os.path.join(tmp, "pred_bad")
+        with open(os.devnull, "w") as dn, contextlib.redirect_stdout(dn), contextlib.redirect_stderr(dn):
+            rc = P.main(["--ckpt", ckp, "--processed-dir", os.path.dirname(bad), "--out", out_bad,
+                         "--device", device])
+        chk("predict main: grid != checkpoint grid refused (exit 2, nothing written)",
+            rc == 2 and not os.path.exists(out_bad), "rc %s" % rc)
+    finally:
+        if own:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 GROUP_FN = {"convention": group_convention, "losses": group_losses, "upstream": group_upstream,
-            "train": group_train}
+            "train": group_train, "predict": group_predict}
 
 
 def run_groups(groups=GROUPS, device="cpu", upstream_dir=None):

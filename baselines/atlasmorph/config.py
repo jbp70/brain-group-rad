@@ -115,3 +115,21 @@ def build_train_parser():
     p.add_argument("--device", default="gpu", choices=["gpu", "cpu"])
     p.add_argument("--shape", default=None, help=argparse.SUPPRESS)  # test override, e.g. 32x48x32
     return p
+
+
+def build_predict_parser():
+    p = argparse.ArgumentParser(description="Register every subject of a processed folder (Mindboggle) to the "
+                                            "learned template of a train_atlasmorph.py checkpoint and write the "
+                                            "fields in our layout (xyz +++ mm).")
+    p.add_argument("--ckpt", required=True,
+                   help="checkpoint directory <run>/ckpt (latest checkpoint) or a prefix <run>/ckpt/ckpt-<N>; "
+                        "config.json is read from <run>")
+    p.add_argument("--processed-dir", required=True, help="e.g. .../data/processed/mindboggle")
+    p.add_argument("--out", required=True)
+    p.add_argument("--label-name", default="dkt31aseg")
+    p.add_argument("--subjects-file", default=None, help="optional list of subject folder names")
+    p.add_argument("--max-subjects", type=int, default=0, help="first N subjects only (smoke; 0 = all)")
+    p.add_argument("--device", default="gpu", choices=["gpu", "cpu"])
+    p.add_argument("--no-moved", dest="write_moved", action="store_false",
+                   help="do not write <subject_dir>_moved.nii.gz (check-convention needs them)")
+    return p

@@ -27,7 +27,10 @@ BASH = shutil.which("bash")
 HAS_TF = importlib.util.find_spec("tensorflow") is not None
 # (script, partition, GPU job)
 SLURM_SCRIPTS = (("atlasmorph_memory.sh", "rtx8000", True),
-                 ("atlasmorph_train.sh", "rtx8000", True))
+                 ("atlasmorph_train.sh", "rtx8000", True),
+                 ("atlasmorph_mindboggle.sh", "rtx8000", True),
+                 ("atlasmorph_eval.sh", "basic", False))
+OURS = "r1_v3_gB_lt_v2_tta_flip8_rc2"
 
 
 def _read(path):
@@ -200,6 +203,9 @@ class TestSlurmStatic(unittest.TestCase):
                 self.assertEqual("#SBATCH --gpus=1\n" in text, gpu)
                 if gpu:
                     self.assertIn("#SBATCH --cpus-per-task=3\n", text)
+                else:
+                    self.assertIn("#SBATCH --cpus-per-task=8\n", text)
+                    self.assertNotIn("--gpus", text)
                 mem = re.search(r"(?m)^#SBATCH --mem=(\d+)G$", text)
                 self.assertIsNotNone(mem)
                 self.assertLessEqual(int(mem.group(1)), 128)
@@ -257,6 +263,128 @@ class TestTrainDryRun(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+@unittest.skipIf(BASH is None, "bash not available")
+class TestMindboggleDryRun(unittest.TestCase):
+    """BGR_DRY_RUN=1 PROJ=<tmp> bash slurm/atlasmorph_mindboggle.sh prints only the RUN lines of the
+    self-test, predict and check-convention steps and writes nothing."""
+
+    ENV_KEYS = ("RUN_NAME", "CKPT", "NAME", "OUT", "PROCESSED", "MAX_SUBJECTS", "SUBJECTS_FILE", "SKIP_SELFTEST",
+                "EXTRA", "REPO", "SIF", "SLURM_JOB_ID")
+
+    def _run(self, proj, **extra):
+        env = dict((k, v) for k, v in os.environ.items() if k not in self.ENV_KEYS)
+        env.update(BGR_DRY_RUN="1", PROJ=proj)
+        env.update(extra)
+        return subprocess.run([BASH, os.path.join(REPO, "slurm", "atlasmorph_mindboggle.sh")],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env)
+
+    def test_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="atlasmorph_mb_dry_")
+        try:
+            r = self._run(tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+            out = tmp + "/baselines/atlasmorph/mindboggle_results/atlasmorph"
+            proc = tmp + "/data/processed/mindboggle"
+            self.assertEqual(lines, [
+                "RUN selftest: python baselines/atlasmorph/selftest.py --device cpu --groups convention,predict",
+                "RUN predict: python baselines/atlasmorph/predict_atlasmorph.py --ckpt "
+                "%s/results/atlasmorph/atlasmorph_lumir_uncond/ckpt --processed-dir %s --out %s --device gpu"
+                % (tmp, proc, out),
+                "RUN check-convention: python -m evaluation check-convention --processed-dir %s --n-subjects 4 "
+                "--fwd %s/{subject_dir}_fwd.nii.gz --inv %s/{subject_dir}_inv.nii.gz --moved %s/{subject_dir}"
+                "_moved.nii.gz --out %s/check_convention.json" % (proc, out, out, out, out)])
+            r = self._run(tmp, SKIP_SELFTEST="1", MAX_SUBJECTS="2", NAME="atlasmorph_smoke4", RUN_NAME="x_b2")
+            lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+            out = tmp + "/baselines/atlasmorph/mindboggle_results/atlasmorph_smoke4"
+            self.assertEqual(len(lines), 2, r.stdout)
+            self.assertTrue(lines[0].startswith("RUN predict: "), lines[0])
+            self.assertIn("--ckpt %s/results/atlasmorph/x_b2/ckpt " % tmp, lines[0])
+            self.assertTrue(lines[0].endswith("--out %s --device gpu --max-subjects 2" % out), lines[0])
+            self.assertIn("--n-subjects 2 ", lines[1])
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipIf(BASH is None, "bash not available")
+class TestEvalDryRun(unittest.TestCase):
+    """BGR_DRY_RUN=1 PROJ=<tmp> bash slurm/atlasmorph_eval.sh prints the 8 planned parts and writes nothing;
+    shared output folders are refused (exit 2)."""
+
+    ENV_KEYS = ("NAME", "PRED", "OURS", "DETAIL", "DECOMP", "STATS", "WORKERS", "REPO", "SIF", "PROCESSED",
+                "SLURM_CPUS_PER_TASK")
+
+    def _run(self, proj, **extra):
+        env = dict((k, v) for k, v in os.environ.items() if k not in self.ENV_KEYS)
+        env.update(BGR_DRY_RUN="1", PROJ=proj)
+        env.update(extra)
+        return subprocess.run([BASH, os.path.join(REPO, "slurm", "atlasmorph_eval.sh")], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, env=env)
+
+    def test_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="atlasmorph_eval_dry_")
+        try:
+            r = self._run(tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            runs = [ln for ln in r.stdout.splitlines() if ln.startswith("RUN ")]
+            pred = tmp + "/baselines/atlasmorph/mindboggle_results/atlasmorph"
+            res = tmp + "/results"
+
+            def one(*parts):
+                hit = [ln for ln in runs if all(p in ln for p in parts)]
+                self.assertEqual(len(hit), 1, "%s in:\n%s" % (parts, "\n".join(runs)))
+                return hit[0]
+
+            one("-m evaluation run", "--method atlasmorph ", "--atlas %s/atlas.nii.gz" % pred,
+                "--atlas-seg %s/atlas_seg.nii.gz" % pred, "--components xyz --signs +++ --units mm",
+                "--pairs all --forward-metrics", "--workers 8", "--out %s/eval_mindboggle/atlasmorph" % res)
+            one("-m evaluation run", "--method atlasmorph_mean", "--atlas %s/atlas_mean.nii.gz" % pred,
+                "--pairs none --forward-metrics", "--out %s/eval_mindboggle/atlasmorph_mean" % res)
+            one("scripts/template_detail.py", "--atlas learned=%s/atlas.nii.gz" % pred,
+                "--atlas mean=%s/atlas_mean.nii.gz" % pred, "--out %s/template_detail/atlasmorph/atlasmorph" % res)
+            one("scripts/atlas_sharpness_decomp.py run", "--name atlasmorph",
+                "--eval-summary %s/eval_mindboggle/atlasmorph/summary.json" % res,
+                "--out %s/atlas_sharpness/decomp_atlasmorph" % res)
+            one("scripts/atlas_sharpness_decomp.py report", "--out %s/atlas_sharpness/decomp_atlasmorph" % res,
+                "--order %s,r1_v3_gB_tta_flip8_rc2,multimorph_baseline,ants_syn,aladdin,atlasmorph" % OURS)
+            one("scripts/moved_detail.py",
+                "--method atlasmorph=%s/{subject_dir}_moved.nii.gz,%s/{subject_dir}_fwd.nii.gz" % (pred, pred),
+                "--method %s=%s/predict_mindboggle/%s/fields/{subject_dir}_moved.nii.gz" % (OURS, res, OURS),
+                "--out %s/template_detail/atlasmorph/moved_detail/atlasmorph+%s" % (res, OURS))
+            fc = tmp + "/scratch/agent/final_comparison"
+            one("paired_stats.py", "--method %s/eval_mindboggle/%s " % (res, OURS),
+                "--refs %s/eval_mindboggle/atlasmorph " % res, "--out %s/%s_vs_atlasmorph" % (fc, OURS))
+            one("paired_stats.py", "--method %s/eval_mindboggle/%s_mean" % (res, OURS),
+                "--refs %s/eval_mindboggle/atlasmorph_mean" % res, "--out %s/%s_vs_atlasmorph_mean" % (fc, OURS))
+            self.assertEqual(len(runs), 8, "\n".join(runs))
+            self.assertIn("LINK %s/atlas_sharpness/decomp_atlasmorph/aladdin -> %s/atlas_sharpness/decomp_aladdin/"
+                          "aladdin" % (res, res), r.stdout)
+            for ln in runs:
+                out_part = ln.split("--out")[-1]
+                for shared in ("decomp_lt/", "decomp_mindboggle", "decomp_aladdin", "template_detail/lt",
+                               "template_detail/aladdin"):
+                    self.assertNotIn(shared, out_part, ln)
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_refuses_shared_folders(self):
+        tmp = tempfile.mkdtemp(prefix="atlasmorph_eval_dry_")
+        try:
+            for k, v in (("DECOMP", tmp + "/results/atlas_sharpness/decomp_lt"),
+                         ("DECOMP", tmp + "/results/atlas_sharpness/decomp_mindboggle/"),
+                         ("DETAIL", tmp + "/results/template_detail/lt"),
+                         ("DECOMP", tmp + "/results/atlas_sharpness/decomp_aladdin"),
+                         ("DETAIL", tmp + "/results/template_detail/aladdin/")):
+                r = self._run(tmp, **{k: v})
+                self.assertEqual(r.returncode, 2, "%s=%s: %s" % (k, v, r.stdout + r.stderr))
+                self.assertIn("shared folder", r.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 @unittest.skipUnless(HAS_TF, "TensorFlow not installed")
 class TestSelftest(unittest.TestCase):
     """Self-test groups in a subprocess each (CPU; TensorFlow stays out of this process)."""
@@ -281,6 +409,9 @@ class TestSelftest(unittest.TestCase):
 
     def test_train(self):
         self._run("train")
+
+    def test_predict(self):
+        self._run("predict")
 
 
 if __name__ == "__main__":
