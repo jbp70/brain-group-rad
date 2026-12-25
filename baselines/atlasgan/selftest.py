@@ -21,6 +21,12 @@ Groups (``--groups g1,g2``, default all):
               translation; the first call traces twice because it creates the Adam slots); U9
               UPSTREAM.diff current. Grid --upstream-grid (default 96x112x80; sizes must be multiples
               of 16 above train_script.py's TensorBoard slice indices (80, 96, 70)).
+  train       train_atlasgan.main on a fake npy export (4 train / 2 val images, 32x48x32, tiny networks,
+              12 iterations, always on the CPU so runs are deterministic): run files and records,
+              linear average, MeanStream count (2 per iteration, unchanged by validation), spectral norms
+              of the discriminator kernels, --max-iters 6 + resume == uninterrupted run (every
+              checkpointed tensor: G, D, Adam slots, iteration), refusals (changed settings,
+              --conditional), probe JSON, gen_outside_tape D step == default D step.
 
     python baselines/atlasgan/selftest.py [--device auto|cpu|gpu] [--atlasgan-dir <clone>] [--groups ...]
     python baselines/atlasgan/selftest.py --atlasgan-dir <clone> --write-upstream-diff
@@ -32,6 +38,7 @@ import contextlib
 import difflib
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -49,10 +56,15 @@ from baselines.atlasgan import tfenv  # noqa: E402  (imports tensorflow)
 from baselines.atlasgan import convert as C  # noqa: E402
 from baselines.atlasgan import data as D  # noqa: E402
 # numpy helpers of the Aladdin self-test (that module imports no torch at import time)
-from baselines.aladdin.selftest import blob_image, brain_like, interior, smooth_field  # noqa: E402,F401
+from baselines.aladdin.selftest import blob_image, brain_like, interior, make_fake_export, smooth_field  # noqa: E402,F401
 
-GROUPS = ("convention", "ops", "augment", "upstream")
+GROUPS = ("convention", "ops", "augment", "upstream", "train")
 SHAPE = (32, 48, 32)  # divisible by 16 (four stride-2 levels)
+# group train / tiny_run: 4 epochs x 3 steps = 12 iterations of tiny networks on the CPU (deterministic)
+TRAIN_ARGS = ["--shape", "32x48x32", "--g-ch", "4", "--d-ch", "4", "--avg-n", "4", "--epochs", "4",
+              "--steps-per-epoch", "3", "--ckpt-every", "3", "--keep-every", "6", "--val-every", "6", "--val-max", "2",
+              "--log-every", "3", "--workers", "0", "--device", "cpu"]
+TINY_ITERS = 12
 UPSTREAM_GRID = (96, 112, 80)
 UPSTREAM_FULL_GRID = (160, 192, 160)  # upstream networks.py literals, unmodified
 TB_SLICES = (80, 96, 70)  # train_script.py gen_train_step TensorBoard slice indices
@@ -855,7 +867,213 @@ def _check_upstream_grid(grid):
         raise ValueError("--upstream-grid %s: 3 multiples of 16 above (80, 96, 70) needed" % (grid,))
 
 
-GROUP_FN = {"convention": group_convention, "ops": group_ops, "augment": group_augment, "upstream": group_upstream}
+# ------------------------------------------------------------------ group train
+def train_args(export, run_dir, extra=()):
+    """train_atlasgan.py arguments of the tiny run (TRAIN_ARGS) for ``export`` / ``run_dir``, plus ``extra``."""
+    return ["--export-root", export, "--run-dir", run_dir] + TRAIN_ARGS + list(extra)
+
+
+def tiny_run(tmp):
+    """Train the tiny model of group train in ``tmp`` (fake npy export of baselines.aladdin.selftest with 4 train /
+    2 val images at 32x48x32, 12 iterations on the CPU) -> its run dir (config.json, linear_average.npy,
+    ckpt/ckpt-12, template_final.nii.gz); used by group predict."""
+    from baselines.atlasgan import train_atlasgan
+    export = os.path.join(tmp, "export")
+    if not os.path.isfile(os.path.join(export, "export_manifest.csv")):
+        make_fake_export(export, shape=SHAPE)
+    run = os.path.join(tmp, "run_tiny")
+    rc = train_atlasgan.main(train_args(export, run))
+    if rc != 0:
+        raise RuntimeError("tiny Atlas-GAN training failed with exit code %d" % rc)
+    return run
+
+
+def _jsonl(path):
+    if not os.path.isfile(path):
+        return []
+    with open(path) as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+def _load_json(path):
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def _f(v, fmt="%.4f"):
+    return "-" if v is None else fmt % v
+
+
+def _quiet(fn, *args):
+    """fn(*args) with stderr discarded (expected refusal messages)."""
+    with open(os.devnull, "w") as dn, contextlib.redirect_stderr(dn):
+        return fn(*args)
+
+
+def _ckpt_compare(prefix_a, prefix_b):
+    """Every saved tensor of two checkpoints except save_counter and the object graph -> (max |a - b|, worst key,
+    number of tensors, number of optimizer slot tensors); inf when key sets, shapes or non-numeric values differ."""
+    import tensorflow as tf
+    skip = ("_CHECKPOINTABLE_OBJECT_GRAPH", "save_counter/")
+    keys_a = sorted(k for k, _ in tf.train.list_variables(prefix_a) if not k.startswith(skip))
+    keys_b = sorted(k for k, _ in tf.train.list_variables(prefix_b) if not k.startswith(skip))
+    if keys_a != keys_b:
+        return float("inf"), "key sets differ (%d vs %d)" % (len(keys_a), len(keys_b)), len(keys_a), 0
+    ra, rb = tf.train.load_checkpoint(prefix_a), tf.train.load_checkpoint(prefix_b)
+    worst, name = 0.0, ""
+    for k in keys_a:
+        a, b = np.asarray(ra.get_tensor(k)), np.asarray(rb.get_tensor(k))
+        if a.shape != b.shape:
+            return float("inf"), k, len(keys_a), 0
+        if a.dtype.kind in "biuf":
+            d = float(np.abs(a.astype(np.float64) - b.astype(np.float64)).max()) if a.size else 0.0
+        else:
+            d = 0.0 if np.array_equal(a, b) else float("inf")
+        if d > worst:
+            worst, name = d, k
+    return worst, name or "all bitwise equal", len(keys_a), sum(".OPTIMIZER_SLOT/" in k for k in keys_a)
+
+
+def _gen_outside_tape_check():
+    """One D step with gen_outside_tape == the default D step from identical weights and inputs (CPU) ->
+    (max loss diff, max G / D variable diff, max D Adam slot diff, default losses)."""
+    import tensorflow as tf
+    from baselines.atlasgan import model as M
+    from baselines.atlasgan import steps as S
+    rng = np.random.RandomState(12)
+    with tf.device("/CPU:0"):
+        tf.random.set_seed(12)
+        g1, d1 = M.build_generator(SHAPE, g_ch=4), M.build_discriminator(SHAPE, d_ch=4)
+        g2, d2 = M.build_generator(SHAPE, g_ch=4), M.build_discriminator(SHAPE, d_ch=4)
+        g2.set_weights(g1.get_weights())
+        d2.set_weights(d1.get_weights())
+        avg, _ = brain_like(rng, SHAPE)
+        tgt, real, avg5 = (tf.constant(a[None, ..., None].astype(np.float32))
+                           for a in (blob_image(rng, SHAPE), blob_image(rng, SHAPE), avg))
+        draws = (tf.constant([2], tf.int32), tf.constant([1], tf.int32), tf.constant([0.7], tf.float32),
+                 tf.constant([[1, -1, 2]], tf.int32))
+        losses, d_opts = [], []
+        for g, d, outside in ((g1, d1, False), (g2, d2, True)):
+            g_opt, d_opt = S.get_optimizers(1e-4, 0.5, 0.999, 1e-4, 0.5, 0.999)
+            disc_step, _ = S.make_steps(g, d, g_opt, d_opt, gen_outside_tape=outside)
+            out = disc_step(tgt, avg5, real, tf.constant(0, tf.int64), *draws)
+            losses.append({k: float(v) for k, v in out.items()})
+            d_opts.append(d_opt)
+        dl = max(abs(losses[0][k] - losses[1][k]) for k in losses[0])
+        dv = max(float(np.abs(a.numpy() - b.numpy()).max())
+                 for a, b in zip(g1.variables + d1.variables, g2.variables + d2.variables))
+        ds = max(float(np.abs(d_opts[0].get_slot(a, s).numpy() - d_opts[1].get_slot(b, s).numpy()).max())
+                 for a, b in zip(d1.trainable_variables, d2.trainable_variables) for s in ("m", "v"))
+    return dl, dv, ds, losses[0]
+
+
+def group_train(chk, tmp=None, **_):
+    import tensorflow as tf
+    from baselines.atlasgan import model as M
+    from baselines.atlasgan import train_atlasgan as T
+    from baselines.atlasgan.third_party.tfa import SpectralNormalization
+    own = tmp is None
+    tmp = tmp or tempfile.mkdtemp(prefix="atlasgan_selftest_train_")
+    try:
+        export = make_fake_export(os.path.join(tmp, "export"), shape=SHAPE)
+        run_a, run_b = os.path.join(tmp, "run_a"), os.path.join(tmp, "run_b")
+        ck_a, ck_b = os.path.join(run_a, "ckpt", "ckpt-12"), os.path.join(run_b, "ckpt", "ckpt-12")
+        # straight run A
+        ta = time.time()
+        rc = T.main(train_args(export, run_a))
+        chk("train: straight run A (12 iterations) exit 0 with done.json",
+            rc == 0 and os.path.isfile(os.path.join(run_a, "done.json")), "rc %s, %.0f s" % (rc, time.time() - ta))
+        recs = _jsonl(os.path.join(run_a, "metrics.jsonl"))
+        trs = [r for r in recs if r.get("type") == "train"]
+        vals = [r for r in recs if r.get("type") == "val"]
+        vkeys = ("ncc", "dice", "fold_fwd_pct", "fold_inv_pct", "disp_fwd_mm", "disp_inv_mm", "template_std",
+                 "template_grad", "mean_stream_abs", "mean_stream_count")
+        ok_tr = [r["iteration"] for r in trs] == [3, 6, 9, 12] and all(
+            r["g_total"] is not None and r["d_total"] is not None and r["nonfinite"] == 0 for r in trs)
+        ok_val = [r["iteration"] for r in vals] == [6, 12] and all(r.get(k) is not None for r in vals for k in vkeys)
+        chk("train: metrics train records at 3, 6, 9, 12 and val records at 6, 12 (finite)", ok_tr and ok_val,
+            "val NCC %s, Dice %s, fold fwd %s %%" % ([_f(r.get("ncc")) for r in vals],
+                                                    [_f(r.get("dice")) for r in vals],
+                                                    [_f(r.get("fold_fwd_pct")) for r in vals]))
+        files = ("config.json", "linear_average.npy", "linear_average.json", "linear_average.nii.gz",
+                 "template/template_iter_0000006.nii.gz", "template/template_iter_0000012.nii.gz",
+                 "template_final.nii.gz", "ckpt/state.json", "ckpt/ckpt-12.index", "ckpt/ckpt-9.index",
+                 "ckpt_keep/ckpt-0000006.index", "ckpt_keep/ckpt-0000012.index")
+        missing = [f for f in files if not os.path.isfile(os.path.join(run_a, f))]
+        stale = [f for f in ("ckpt/ckpt-3.index", "ckpt/ckpt-6.index") if os.path.exists(os.path.join(run_a, f))]
+        rows = D.read_rows(export, "train", shape=SHAPE)
+        want = np.mean([np.load(r["image"]).astype(np.float64) for r in rows], 0)
+        avg = np.load(os.path.join(run_a, "linear_average.npy")) if not missing else np.zeros(SHAPE, np.float32)
+        e_avg = float(np.abs(avg - want).max())
+        chk("train: run files; linear average == mean of the 4 training images; 2 checkpoints kept",
+            not missing and not stale and e_avg <= 1e-6, "missing %s, stale %s, |avg - mean| %.1e" % (missing, stale, e_avg))
+        # trained weights through the checkpoint (the restore path of predict_atlasgan.py)
+        with tf.device("/CPU:0"):
+            gen, disc = M.build_generator(SHAPE, g_ch=4), M.build_discriminator(SHAPE, d_ch=4)
+            tf.train.Checkpoint(generator=gen, discriminator=disc).restore(ck_a).expect_partial()
+        count = float(gen.get_layer("mean_stream").count.numpy()[0])
+        vcounts = [r.get("mean_stream_count") for r in vals]
+        chk("train: MeanStream count == 24 (2 x 12 iterations), unchanged by validation",
+            count == 2.0 * TINY_ITERS and vcounts == [12.0, 24.0],
+            "ckpt-12 count %s, val records (after validating) %s" % (count, vcounts))
+        sig = []
+        for layer in disc.layers:
+            if isinstance(layer, SpectralNormalization):
+                w = layer.layer.kernel.numpy().astype(np.float64)
+                sig.append(float(np.linalg.svd(w.reshape(-1, w.shape[-1]), compute_uv=False)[0]))
+        chk("train: spectral norms of the 4 SN discriminator kernels in [0.9, 1.1] (numpy SVD)",
+            len(sig) == 4 and all(0.9 <= s <= 1.1 for s in sig), "sigma %s" % ["%.4f" % s for s in sig])
+        # run B: --max-iters 6, then the identical command without it
+        rc1 = T.main(train_args(export, run_b, ["--max-iters", "6"]))
+        st = _load_json(os.path.join(run_b, "ckpt", "state.json"))
+        chk("train: run B --max-iters 6: exit 0, state.json at ckpt-6, no done.json",
+            rc1 == 0 and st.get("iteration") == 6 and st.get("path") == os.path.join("ckpt", "ckpt-6") and
+            not os.path.exists(os.path.join(run_b, "done.json")), "rc %s, state %s" % (rc1, st.get("path")))
+        rc2 = T.main(train_args(export, run_b))
+        resumed = [r["iteration"] for r in _jsonl(os.path.join(run_b, "metrics.jsonl")) if r.get("type") == "resume"]
+        chk("train: run B resumed at 6 by the command without --max-iters, finishes (exit 0, done.json)",
+            rc2 == 0 and resumed == [6] and os.path.isfile(os.path.join(run_b, "done.json")),
+            "rc %s, resume records at %s" % (rc2, resumed))
+        if os.path.isfile(ck_a + ".index") and os.path.isfile(ck_b + ".index"):
+            worst, key, n_keys, n_slots = _ckpt_compare(ck_a, ck_b)
+            its = [int(tf.train.load_checkpoint(p).get_tensor("iteration/.ATTRIBUTES/VARIABLE_VALUE"))
+                   for p in (ck_a, ck_b)]
+        else:
+            worst, key, n_keys, n_slots, its = float("inf"), "missing checkpoint", 0, 0, []
+        n_train = len(gen.trainable_variables) + len(disc.trainable_variables)
+        chk("train: resumed == uninterrupted: all of ckpt-12 (G, D, Adam slots, iteration) <= 1e-6",
+            worst <= 1e-6 and n_slots == 2 * n_train and its == [TINY_ITERS] * 2,
+            "max diff %.1e (%s), %d tensors, %d Adam slots, iteration %s" % (worst, key, n_keys, n_slots, its))
+        # refusals
+        rc3 = _quiet(T.main, train_args(export, run_b, ["--lr-g", "2e-4"]))
+        chk("train: resume with changed settings (--lr-g 2e-4) refused (exit 2)", rc3 == 2, "rc %s" % rc3)
+        run_c = os.path.join(tmp, "run_conditional")
+        rc4 = _quiet(T.main, train_args(export, run_c, ["--conditional"]))
+        chk("train: --conditional refused (exit 2), nothing written", rc4 == 2 and not os.path.exists(run_c),
+            "rc %s" % rc4)
+        # probe mode
+        pj = os.path.join(tmp, "probe", "probe.json")
+        run_p = os.path.join(tmp, "run_probe")
+        rc5 = T.main(train_args(export, run_p, ["--probe-iters", "3", "--probe-json", pj]))
+        pr = _load_json(pj)
+        chk("train: probe mode (3 iterations): JSON status ok with step times, no run dir",
+            rc5 == 0 and pr.get("status") == "ok" and pr.get("n_iters") == 3 and not os.path.exists(run_p) and
+            all(pr.get(k) is not None for k in ("iter_s", "d_step_s", "g_step_s", "data_wait_s")),
+            "rc %s, iter %s s (D %s s, G %s s)" % (rc5, _f(pr.get("iter_s"), "%.3f"), _f(pr.get("d_step_s"), "%.3f"),
+                                                   _f(pr.get("g_step_s"), "%.3f")))
+        # gen_outside_tape
+        dl, dv, ds, lo = _gen_outside_tape_check()
+        chk("train: gen_outside_tape D step == default D step (losses, G / D vars, Adam)", max(dl, dv, ds) <= 1e-6,
+            "max diff losses %.1e, variables %.1e, slots %.1e; d_total %.5f" % (dl, dv, ds, lo["d_total"]))
+    finally:
+        if own:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+GROUP_FN = {"convention": group_convention, "ops": group_ops, "augment": group_augment, "upstream": group_upstream,
+            "train": group_train}
 
 
 def run_groups(groups=GROUPS, device="auto", atlasgan_dir=None, upstream_grid=UPSTREAM_GRID):
