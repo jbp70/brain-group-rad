@@ -34,7 +34,10 @@ BASH = shutil.which("bash")
 SHAPE = (32, 48, 32)
 # (script, job name, partition, GPU job, time limit)
 SLURM_SCRIPTS = (("atlasgan_memory.sh", "bgr-atlasgan-mem", "rtx8000", True, "04:00:00"),
-                 ("atlasgan_train.sh", "bgr-atlasgan", "rtx8000", True, "120:00:00"))
+                 ("atlasgan_train.sh", "bgr-atlasgan", "rtx8000", True, "120:00:00"),
+                 ("atlasgan_mindboggle.sh", "bgr-atlasgan-mb", "rtx6000", True, "03:00:00"),
+                 ("atlasgan_eval.sh", "bgr-atlasgan-eval", "basic", False, "16:00:00"))
+OURS = "r1_v3_gB_lt_v2_tta_flip8_rc2"
 
 
 def _read(path):
@@ -246,6 +249,11 @@ class TestSlurmStatic(unittest.TestCase):
                 self.assertEqual("#SBATCH --gpus=1\n" in text, gpu)
                 if gpu:
                     self.assertIn("#SBATCH --cpus-per-task=3\n", text)
+                    self.assertIn("SINGULARITYENV_TMPDIR", text)
+                    self.assertIn("singularity exec --nv ", text)
+                else:
+                    self.assertNotIn("--gpus", text)
+                    self.assertIn("#SBATCH --cpus-per-task=8\n", text)
                 mem = re.search(r"(?m)^#SBATCH --mem=(\d+)G$", text)
                 self.assertIsNotNone(mem)
                 self.assertLessEqual(int(mem.group(1)), 128)
@@ -255,7 +263,12 @@ class TestSlurmStatic(unittest.TestCase):
                 self.assertIn("tf10_nv.sif", text)
                 self.assertNotIn("pt_nv.sif", text)
                 self.assertIn("BGR_DRY_RUN", text)
-                self.assertIn("SINGULARITYENV_TMPDIR", text)
+
+    def test_eval_wrapper(self):
+        text = _read(os.path.join(REPO, "slurm", "atlasgan_eval.sh"))
+        self.assertIn('exec bash "$EVAL"', text)
+        self.assertIn('EVAL="$REPO/slurm/aladdin_eval.sh"', text)
+        self.assertNotIn("singularity exec", text)
 
     @unittest.skipIf(BASH is None, "bash not available")
     def test_bash_syntax(self):
@@ -357,6 +370,124 @@ class TestMemoryDryRun(unittest.TestCase):
             shutil.rmtree(clone, ignore_errors=True)
 
 
+@unittest.skipIf(BASH is None, "bash not available")
+class TestMindboggleDryRun(unittest.TestCase):
+    """BGR_DRY_RUN=1 PROJ=<tmp> bash slurm/atlasgan_mindboggle.sh prints self-test, predict, check-convention and
+    gate, writes nothing."""
+
+    ENV_KEYS = ("RUN_NAME", "RUN_DIR", "CKPT", "NAME", "OUT", "PROCESSED", "MAX_SUBJECTS", "SUBJECTS_FILE",
+                "SKIP_SELFTEST", "EXTRA", "SIF", "SCRATCH_ROOT", "SLURM_JOB_ID", "BGR_REPO_SHA")
+
+    def test_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="atlasgan_mb_dry_")
+        try:
+            r, runs = _dry_run("atlasgan_mindboggle.sh", self.ENV_KEYS, tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = tmp + "/baselines/atlasgan/mindboggle_results/atlasgan"
+            proc = tmp + "/data/processed/mindboggle"
+            self.assertEqual(runs, [
+                "RUN self-test: python baselines/atlasgan/selftest.py --groups convention,predict",
+                "RUN predict: python baselines/atlasgan/predict_atlasgan.py --run-dir %s/results/atlasgan/atlasgan_lumir "
+                "--processed-dir %s --out %s" % (tmp, proc, out),
+                "RUN check-convention: python -m evaluation check-convention --processed-dir %s --n-subjects 4 "
+                "--fwd %s/{subject_dir}_fwd.nii.gz --inv %s/{subject_dir}_inv.nii.gz --moved %s/{subject_dir}_moved.nii.gz "
+                "--out %s/check_convention.json" % (proc, out, out, out, out),
+                "RUN gate: python -c <inline> %s/check_convention.json" % out])
+            r, runs = _dry_run("atlasgan_mindboggle.sh", self.ENV_KEYS, tmp, MAX_SUBJECTS="2", NAME="atlasgan_smoke2",
+                               CKPT="/c/ckpt_keep/ckpt-0050000", SUBJECTS_FILE="/s.txt", SKIP_SELFTEST="1",
+                               EXTRA="--device gpu")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = tmp + "/baselines/atlasgan/mindboggle_results/atlasgan_smoke2"
+            self.assertEqual(len(runs), 3, r.stdout)
+            self.assertEqual(runs[0], "RUN predict: python baselines/atlasgan/predict_atlasgan.py --run-dir "
+                                      "%s/results/atlasgan/atlasgan_lumir --processed-dir %s --out %s --ckpt "
+                                      "/c/ckpt_keep/ckpt-0050000 --max-subjects 2 --subjects-file /s.txt --device gpu"
+                             % (tmp, proc, out))
+            self.assertIn("--n-subjects 2 ", runs[1])
+            self.assertTrue(runs[1].endswith("--out %s/check_convention.json --subjects-file /s.txt" % out), runs[1])
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gate_uses_gate_accepts(self):
+        text = _read(os.path.join(REPO, "slurm", "atlasgan_mindboggle.sh"))
+        self.assertIn("from scripts.pet_template_eval import gate_accepts", text)
+        self.assertIn('{"components": "xyz", "signs": "+++", "units": "mm", "swap_roles": False}', text)
+
+
+@unittest.skipIf(BASH is None, "bash not available")
+class TestEvalDryRun(unittest.TestCase):
+    """BGR_DRY_RUN=1 PROJ=<tmp> bash slurm/atlasgan_eval.sh -> slurm/aladdin_eval.sh with the Atlas-GAN names: the
+    8 planned parts, nothing written; the shared decomposition / detail folders are refused."""
+
+    ENV_KEYS = ("NAME", "PRED", "OURS", "DETAIL", "DECOMP", "STATS", "WORKERS", "SIF", "PROCESSED",
+                "SLURM_CPUS_PER_TASK")
+
+    def test_dry_run(self):
+        tmp = tempfile.mkdtemp(prefix="atlasgan_eval_dry_")
+        try:
+            r, runs = _dry_run("atlasgan_eval.sh", self.ENV_KEYS, tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            pred = tmp + "/baselines/atlasgan/mindboggle_results/atlasgan"
+            res = tmp + "/results"
+
+            def one(*parts):
+                hit = [ln for ln in runs if all(p in ln for p in parts)]
+                self.assertEqual(len(hit), 1, "%s in:\n%s" % (parts, "\n".join(runs)))
+                return hit[0]
+
+            one("-m evaluation run", "--method atlasgan ", "--atlas %s/atlas.nii.gz" % pred,
+                "--atlas-seg %s/atlas_seg.nii.gz" % pred, "--components xyz --signs +++ --units mm",
+                "--pairs all --forward-metrics", "--workers 8", "--out %s/eval_mindboggle/atlasgan" % res)
+            one("-m evaluation run", "--method atlasgan_mean", "--atlas %s/atlas_mean.nii.gz" % pred,
+                "--pairs none --forward-metrics", "--out %s/eval_mindboggle/atlasgan_mean" % res)
+            one("scripts/template_detail.py", "--atlas learned=%s/atlas.nii.gz" % pred,
+                "--atlas mean=%s/atlas_mean.nii.gz" % pred, "--out %s/template_detail/atlasgan/atlasgan" % res)
+            one("scripts/atlas_sharpness_decomp.py run", "--name atlasgan",
+                "--eval-summary %s/eval_mindboggle/atlasgan/summary.json" % res,
+                "--out %s/atlas_sharpness/decomp_atlasgan" % res)
+            one("scripts/atlas_sharpness_decomp.py report", "--out %s/atlas_sharpness/decomp_atlasgan" % res,
+                "--order %s,r1_v3_gB_tta_flip8_rc2,multimorph_baseline,ants_syn,atlasgan" % OURS)
+            one("scripts/moved_detail.py", "--out %s/template_detail/atlasgan/moved_detail/atlasgan+%s" % (res, OURS),
+                "--method atlasgan=%s/{subject_dir}_moved.nii.gz,%s/{subject_dir}_fwd.nii.gz" % (pred, pred),
+                "--method %s=%s/predict_mindboggle/%s/fields/{subject_dir}_moved.nii.gz" % (OURS, res, OURS))
+            fc = tmp + "/scratch/agent/final_comparison"
+            one("paired_stats.py", "--method %s/eval_mindboggle/%s " % (res, OURS),
+                "--refs %s/eval_mindboggle/atlasgan " % res, "--out %s/%s_vs_atlasgan" % (fc, OURS))
+            one("paired_stats.py", "--method %s/eval_mindboggle/%s_mean" % (res, OURS),
+                "--refs %s/eval_mindboggle/atlasgan_mean" % res, "--out %s/%s_vs_atlasgan_mean" % (fc, OURS))
+            self.assertEqual(len(runs), 8, "\n".join(runs))
+            for ln in runs:
+                self.assertNotIn("aladdin", ln)
+            self.assertEqual(os.listdir(tmp), [])
+            # NAME override follows into PRED and every output
+            r, runs = _dry_run("atlasgan_eval.sh", self.ENV_KEYS, tmp, NAME="atlasgan_k50")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(len(runs), 8)
+            self.assertIn("--atlas %s/baselines/atlasgan/mindboggle_results/atlasgan_k50/atlas.nii.gz" % tmp, runs[0])
+            self.assertIn("--out %s/template_detail/atlasgan/atlasgan_k50" % res, runs[2])
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_refusals(self):
+        tmp = tempfile.mkdtemp(prefix="atlasgan_eval_dry_")
+        empty = tempfile.mkdtemp(prefix="atlasgan_eval_norepo_")
+        try:
+            for k, v in (("DECOMP", tmp + "/results/atlas_sharpness/decomp_lt"),
+                         ("DECOMP", tmp + "/results/atlas_sharpness/decomp_mindboggle/"),
+                         ("DETAIL", tmp + "/results/template_detail/lt")):
+                r, _ = _dry_run("atlasgan_eval.sh", self.ENV_KEYS, tmp, **{k: v})
+                self.assertEqual(r.returncode, 2, "%s=%s: %s" % (k, v, r.stdout + r.stderr))
+            r, runs = _dry_run("atlasgan_eval.sh", self.ENV_KEYS, tmp, REPO=empty)
+            self.assertEqual((r.returncode, runs), (2, []), r.stdout + r.stderr)
+            self.assertIn("missing %s/slurm/aladdin_eval.sh" % empty, r.stderr)
+            self.assertEqual((os.listdir(tmp), os.listdir(empty)), ([], []))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(empty, ignore_errors=True)
+
+
 @unittest.skipUnless(HAS_TF, "TensorFlow not installed")
 class TestSelftest(unittest.TestCase):
 
@@ -390,6 +521,42 @@ class TestSelftest(unittest.TestCase):
         for k in ("resumed == uninterrupted", "MeanStream count == 24", "(--lr-g 2e-4) refused (exit 2)",
                   "--conditional refused (exit 2)", "probe mode", "gen_outside_tape D step == default D step"):
             self.assertIn(k, out)
+
+    def test_predict(self):
+        out = self._run("predict")
+        for k in ("check-convention exit 0, best xyz +++ mm unswapped, unambiguous", "forward_lncc",
+                  "> 0.95", "predict main (tiny run", "iteration 12", "refused (exit 2)"):
+            self.assertIn(k, out)
+
+    def test_predict_defaults(self):
+        from baselines.atlasgan import predict_atlasgan as P
+        a = P.build_parser().parse_args(["--run-dir", "r", "--processed-dir", "p", "--out", "o"])
+        self.assertEqual((a.run_dir, a.ckpt, a.processed_dir, a.out, a.label_name, a.subjects_file, a.max_subjects,
+                          a.device, a.write_moved), ("r", None, "p", "o", "dkt31aseg", None, 0, "auto", True))
+        self.assertFalse(P.build_parser().parse_args(["--run-dir", "r", "--processed-dir", "p", "--out", "o",
+                                                      "--no-moved"]).write_moved)
+        tmp = tempfile.mkdtemp(prefix="atlasgan_predict_args_")
+        try:
+            proc = os.path.join(tmp, "proc")
+            for d in ("B_T1w", "A_T1w", "C"):
+                os.makedirs(os.path.join(proc, d))
+                if d != "C":
+                    open(os.path.join(proc, d, "image.nii.gz"), "w").close()
+            open(os.path.join(proc, "A_T1w", "labels_dkt31aseg.nii.gz"), "w").close()
+            subs = P.find_subjects(proc, "dkt31aseg")
+            self.assertEqual([(s["dir"], s["labels"] is not None) for s in subs], [("A_T1w", True), ("B_T1w", False)])
+            lst = os.path.join(tmp, "subjects.txt")
+            with open(lst, "w") as f:
+                f.write("B\nA_T1w\n")
+            self.assertEqual([s["dir"] for s in P.find_subjects(proc, "dkt31aseg", lst)], ["B_T1w", "A_T1w"])
+            with open(os.devnull, "w") as dn, contextlib.redirect_stderr(dn), contextlib.redirect_stdout(dn):
+                self.assertEqual(P.main(["--run-dir", os.path.join(tmp, "norun"), "--processed-dir", proc,
+                                         "--out", os.path.join(tmp, "o")]), 2)
+                self.assertEqual(P.main(["--run-dir", tmp, "--processed-dir", os.path.join(tmp, "nope"),
+                                         "--out", os.path.join(tmp, "o")]), 2)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "o")))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_train_defaults(self):
         from baselines.atlasgan import train_atlasgan as T

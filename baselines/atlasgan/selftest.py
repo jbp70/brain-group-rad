@@ -27,6 +27,12 @@ Groups (``--groups g1,g2``, default all):
               of the discriminator kernels, --max-iters 6 + resume == uninterrupted run (every
               checkpointed tensor: G, D, Adam slots, iteration), refusals (changed settings,
               --conditional), probe JSON, gen_outside_tape D step == default D step.
+  predict     predict_atlasgan.run on 4 synthetic subjects made from a template with known smooth fields
+              (field_fn instead of the network): file layout, dtypes, inv file == known field, atlas ==
+              template, moved vs template NCC, TF vs scipy moved, `evaluation check-convention` (best xyz
+              +++ mm unswapped, unambiguous), `evaluation run --pairs 2 --forward-metrics`; then the real
+              path: predict_atlasgan.main with the tiny trained checkpoint of tiny_run (CPU), --ckpt of a
+              permanent copy, refusals (grid mismatch, missing checkpoint: exit 2).
 
     python baselines/atlasgan/selftest.py [--device auto|cpu|gpu] [--atlasgan-dir <clone>] [--groups ...]
     python baselines/atlasgan/selftest.py --atlasgan-dir <clone> --write-upstream-diff
@@ -35,6 +41,7 @@ Prints one PASS/FAIL line per check and 'SELF-TEST PASSED' (exit 0) or 'SELF-TES
 import argparse
 import ast
 import contextlib
+import csv
 import difflib
 import hashlib
 import importlib.util
@@ -58,7 +65,7 @@ from baselines.atlasgan import data as D  # noqa: E402
 # numpy helpers of the Aladdin self-test (that module imports no torch at import time)
 from baselines.aladdin.selftest import blob_image, brain_like, interior, make_fake_export, smooth_field  # noqa: E402,F401
 
-GROUPS = ("convention", "ops", "augment", "upstream", "train")
+GROUPS = ("convention", "ops", "augment", "upstream", "train", "predict")
 SHAPE = (32, 48, 32)  # divisible by 16 (four stride-2 levels)
 # group train / tiny_run: 4 epochs x 3 steps = 12 iterations of tiny networks on the CPU (deterministic)
 TRAIN_ARGS = ["--shape", "32x48x32", "--g-ch", "4", "--d-ch", "4", "--avg-n", "4", "--epochs", "4",
@@ -1072,8 +1079,183 @@ def group_train(chk, tmp=None, **_):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ group predict
+def _ncc(a, b):
+    a = a - a.mean()
+    b = b - b.mean()
+    return float((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum() + 1e-30))
+
+
+def _layout(out, dirs, moved=True):
+    want = set(["atlas.nii.gz", "atlas_mean.nii.gz", "atlas_seg.nii.gz", "run_info.json"])
+    sufs = ("_fwd.nii.gz", "_inv.nii.gz", "_moved.nii.gz", "_moved_seg.nii.gz") if moved else (
+        "_fwd.nii.gz", "_inv.nii.gz", "_moved_seg.nii.gz")
+    for d in dirs:
+        want.update(d + suf for suf in sufs)
+    have = set(os.listdir(out)) if os.path.isdir(out) else set()
+    return want, have
+
+
+_SINK = []
+
+
+def _silent(fn, *args):
+    """fn(*args) with stdout and stderr discarded. The sink stays open for the whole process: evaluation's main
+    calls logging.basicConfig, whose root handler keeps the stream it was given (a closed file would make every
+    later log record fail with 'I/O operation on closed file')."""
+    if not _SINK:
+        _SINK.append(open(os.devnull, "w"))
+    with contextlib.redirect_stdout(_SINK[0]), contextlib.redirect_stderr(_SINK[0]):
+        return fn(*args)
+
+
+def group_predict(chk, tmp=None, **_):
+    import nibabel as nib
+    import tensorflow as tf
+    from evaluation import evaluate as E
+    from evaluation import fields as F
+    from baselines.atlasgan import model as M
+    from baselines.atlasgan import predict_atlasgan as P
+    from baselines.atlasgan import vxm_ops as V
+    own = tmp is None
+    tmp = tmp or tempfile.mkdtemp(prefix="atlasgan_selftest_predict_")
+    try:
+        rng = np.random.RandomState(4)
+        shape = SHAPE
+        half = tuple(n // 2 for n in shape)
+        vecint, rescale = V.VecInt(method="ss", int_steps=5), V.RescaleTransform(2.0)
+        atlas0, lab0 = brain_like(rng, shape)
+        proc, out = os.path.join(tmp, "processed"), os.path.join(tmp, "pred")
+        known = []
+        for i in range(4):
+            # smooth half-resolution velocity (|v| max 1.5 half voxels = 3 voxels after the x2 rescale),
+            # integrated like TemplateFields: inv = rescale(VecInt(+v)), fwd = rescale(VecInt(-v))
+            vel = tf.constant(smooth_field(rng, half, 1.5)[None])
+            inv_vox = rescale(vecint(vel)).numpy()[0]
+            fwd_vox = rescale(vecint(-vel)).numpy()[0]
+            known.append((inv_vox, fwd_vox))
+            d = os.path.join(proc, "S%d_T1w" % i)
+            os.makedirs(d)
+            # subject = template pulled through inv (subject -> template), as the generator's moved template
+            nib.save(nib.Nifti1Image(F.warp(atlas0, inv_vox, 1).astype(np.float32), np.eye(4)),
+                     os.path.join(d, "image.nii.gz"))
+            nib.save(nib.Nifti1Image(F.warp(lab0, inv_vox, 0).astype(np.int32), np.eye(4)),
+                     os.path.join(d, "labels_dkt31aseg.nii.gz"))
+        subs = P.find_subjects(proc, "dkt31aseg")
+        info = P.run(subs, out, template=atlas0, field_fn=lambda i, img: known[i],
+                     ckpt_info={"affine": np.eye(4).tolist(), "iteration": 0}, log=lambda *_: None)
+        dirs = [s["dir"] for s in subs]
+        want, have = _layout(out, dirs)
+        chk("predict: files (4 subjects x 4 + atlas, atlas_mean, atlas_seg, run_info.json)", want == have,
+            "%d files, missing %s, extra %s" % (len(have), sorted(want - have), sorted(have - want)))
+        fwd = nib.load(os.path.join(out, "S1_T1w_fwd.nii.gz"))
+        inv = nib.load(os.path.join(out, "S1_T1w_inv.nii.gz"))
+        chk("predict: fwd / inv float32 [X, Y, Z, 3]",
+            fwd.shape == shape + (3,) and inv.shape == shape + (3,) and fwd.get_data_dtype() == np.float32 and
+            inv.get_data_dtype() == np.float32, "%s %s" % (fwd.shape, fwd.get_data_dtype()))
+        e_inv = float(np.abs(np.asarray(inv.dataobj) - known[1][0]).max())
+        e_fwd = float(np.abs(np.asarray(fwd.dataobj) - known[1][1]).max())
+        chk("predict: inv / fwd files == known fields (mm = vox here)", max(e_inv, e_fwd) < 1e-6,
+            "max %.1e / %.1e, |inv| max %.2f vox" % (e_inv, e_fwd, np.abs(known[1][0]).max()))
+        at = np.asarray(nib.load(os.path.join(out, "atlas.nii.gz")).dataobj)
+        chk("predict: atlas.nii.gz == template", np.array_equal(at, atlas0.astype(np.float32)), "")
+        nccs = []
+        for d in dirs:
+            mv = np.asarray(nib.load(os.path.join(out, d + "_moved.nii.gz")).dataobj, np.float32)
+            fv = np.asarray(nib.load(os.path.join(out, d + "_fwd.nii.gz")).dataobj, np.float32)
+            m = interior(shape, fv, margin=4)
+            nccs.append(_ncc(mv[m], atlas0[m]))
+        chk("predict: moved_i vs template interior NCC > 0.98", min(nccs) > 0.98, "min %.4f" % min(nccs))
+        mdiff = info.get("moved_tf_vs_scipy_max")
+        chk("predict: moved TF SpatialTransformer vs scipy (interior) < 1e-4", mdiff is not None and mdiff < 1e-4,
+            "max %.2e" % (mdiff if mdiff is not None else -1))
+        cj = os.path.join(tmp, "check_convention.json")
+        tpl = os.path.join(out, "{subject_dir}_%s.nii.gz")
+        rc = _silent(E.main, ["check-convention", "--processed-dir", proc, "--n-subjects", "4", "--fwd", tpl % "fwd",
+                              "--inv", tpl % "inv", "--moved", tpl % "moved", "--out", cj])
+        js = _load_json(cj)
+        best = js.get("best", {})
+        rk = js.get("ranking", [{}, {}])
+        chk("predict: check-convention exit 0, best xyz +++ mm unswapped, unambiguous",
+            rc == 0 and js.get("unambiguous") is True and
+            best == {"components": "xyz", "signs": "+++", "units": "mm", "swap_roles": False},
+            "rc %s, best %s, ncc %.4f vs second %.4f, identity %.4f" % (
+                rc, best, rk[0].get("ncc", float("nan")), rk[1].get("ncc", float("nan")),
+                js.get("identity_ncc", float("nan"))))
+        ev = os.path.join(tmp, "eval")
+        rc = _silent(E.main, ["run", "--processed-dir", proc, "--method", "atlasgan_selftest", "--fwd", tpl % "fwd",
+                              "--inv", tpl % "inv", "--atlas", os.path.join(out, "atlas.nii.gz"),
+                              "--atlas-seg", os.path.join(out, "atlas_seg.nii.gz"), "--components", "xyz",
+                              "--signs", "+++", "--units", "mm", "--pairs", "2", "--forward-metrics", "--out", ev])
+        rows = []
+        if os.path.isfile(os.path.join(ev, "per_subject.csv")):
+            with open(os.path.join(ev, "per_subject.csv")) as f:
+                rows = list(csv.DictReader(f))
+        fl = [float(r["forward_lncc"]) for r in rows if r.get("forward_lncc") not in (None, "")]
+        chk("predict: evaluation run --pairs 2 --forward-metrics exit 0, forward_lncc present",
+            rc == 0 and len(fl) == 4 and all(np.isfinite(fl)), "rc %s, forward_lncc %s" % (
+                rc, ["%.4f" % x for x in fl]))
+        chk("predict: forward_lncc (template warped by inv vs subject) > 0.95", len(fl) == 4 and min(fl) > 0.95,
+            "min %.4f" % (min(fl) if fl else float("nan")))
+        # real network path: the tiny trained checkpoint of group train through predict_atlasgan.main
+        t0 = time.time()
+        run_dir = tiny_run(os.path.join(tmp, "tiny"))
+        t_train = time.time() - t0
+        out2 = os.path.join(tmp, "pred_tiny")
+        rc = _silent(P.main, ["--run-dir", run_dir, "--processed-dir", proc, "--out", out2, "--device", "cpu"])
+        want, have = _layout(out2, dirs)
+        ri = _load_json(os.path.join(out2, "run_info.json"))
+        chk("predict main (tiny run, latest checkpoint, CPU): exit 0, same layout", rc == 0 and want == have,
+            "rc %s, %d files, tiny training %.0f s" % (rc, len(have), t_train))
+        cfg = _load_json(os.path.join(run_dir, "config.json"))
+        avg = np.load(os.path.join(run_dir, "linear_average.npy"))
+        with tf.device("/CPU:0"):
+            gen = M.build_generator(shape, g_ch=cfg["arch"]["g_ch"])
+            tf.train.Checkpoint(generator=gen).restore(os.path.join(run_dir, "ckpt", "ckpt-%d" % TINY_ITERS)
+                                                       ).expect_partial()
+            want_tpl = M.TemplateFields(gen).template(avg)
+        at2 = np.asarray(nib.load(os.path.join(out2, "atlas.nii.gz")).dataobj) if rc == 0 else np.zeros(shape)
+        e_t = float(np.abs(at2 - want_tpl).max())
+        chk("predict main: atlas.nii.gz == TemplateFields.template(avg) of ckpt-12, iteration 12",
+            e_t <= 1e-6 and ri.get("iteration") == TINY_ITERS and ri.get("network") == "checkpoint" and
+            str(ri.get("checkpoint", "")).endswith("ckpt-%d" % TINY_ITERS),
+            "max %.1e, iteration %s, %s" % (e_t, ri.get("iteration"), os.path.basename(str(ri.get("checkpoint")))))
+        fl_ok = True
+        for d in dirs:
+            p = os.path.join(out2, d + "_fwd.nii.gz")
+            fl_ok &= os.path.isfile(p) and bool(np.all(np.isfinite(np.asarray(nib.load(p).dataobj))))
+        md2 = ri.get("moved_tf_vs_scipy_max")
+        chk("predict main: fields finite, moved TF vs scipy (interior) < 1e-4", fl_ok and md2 is not None and md2 < 1e-4,
+            "max %.2e, |fwd| mean %s mm" % (md2 if md2 is not None else -1,
+                                            ["%.3f" % r["fwd_mean_mm"] for r in ri.get("per_subject", [])]))
+        chk("predict main: affine mismatch vs training affine recorded as WARNING",
+            any("training affine" in w for w in ri.get("warnings", [])), ri.get("warnings"))
+        out3 = os.path.join(tmp, "pred_keep")
+        keep = os.path.join(run_dir, "ckpt_keep", "ckpt-%07d" % 6)
+        rc = _silent(P.main, ["--run-dir", run_dir, "--ckpt", keep, "--processed-dir", proc, "--out", out3,
+                              "--device", "cpu", "--no-moved"])
+        want, have = _layout(out3, dirs, moved=False)
+        ri3 = _load_json(os.path.join(out3, "run_info.json"))
+        chk("predict main --ckpt ckpt_keep/ckpt-0000006 --no-moved: iteration 6, no _moved files",
+            rc == 0 and want == have and ri3.get("iteration") == 6, "rc %s, iteration %s, %d files" % (
+                rc, ri3.get("iteration"), len(have)))
+        bad = os.path.join(tmp, "processed_bad", "B0_T1w")
+        os.makedirs(bad)
+        nib.save(nib.Nifti1Image(np.zeros((32, 48, 30), np.float32), np.eye(4)), os.path.join(bad, "image.nii.gz"))
+        rc_g = _silent(P.main, ["--run-dir", run_dir, "--processed-dir", os.path.dirname(bad), "--out",
+                                os.path.join(tmp, "pred_bad"), "--device", "cpu"])
+        rc_c = _silent(P.main, ["--run-dir", run_dir, "--ckpt", os.path.join(run_dir, "ckpt", "ckpt-999"),
+                                "--processed-dir", proc, "--out", os.path.join(tmp, "pred_bad2"), "--device", "cpu"])
+        chk("predict main: grid 32x48x30 != checkpoint grid and a missing --ckpt refused (exit 2)",
+            rc_g == 2 and rc_c == 2 and not os.path.exists(os.path.join(tmp, "pred_bad")) and
+            not os.path.exists(os.path.join(tmp, "pred_bad2")), "rc %s / %s" % (rc_g, rc_c))
+    finally:
+        if own:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 GROUP_FN = {"convention": group_convention, "ops": group_ops, "augment": group_augment, "upstream": group_upstream,
-            "train": group_train}
+            "train": group_train, "predict": group_predict}
 
 
 def run_groups(groups=GROUPS, device="auto", atlasgan_dir=None, upstream_grid=UPSTREAM_GRID):
