@@ -1,0 +1,266 @@
+--- a/src/networks.py
++++ b/baselines/atlasgan/third_party/atlasgan_neeldey/networks.py
+@@ -1,24 +1,22 @@
++# [bgr] Modified from neel-dey/Atlas-GAN src/networks.py at commit 4f30012 (MIT License, see LICENSE here).
++# [bgr] Changes are marked with '[bgr]' and listed in README.md; UPSTREAM.diff = diff vs upstream.
++# [bgr] Upstream: https://github.com/neel-dey/Atlas-GAN/blob/4f30012d742432c9f565c1676a2fce1342a61e1f/src/networks.py
+ import numpy as np
+ import tensorflow as tf
+ import tensorflow.keras.layers as KL
+ import tensorflow.keras.backend as K
+ 
+-from tensorflow_addons.layers import SpectralNormalization
+-from tensorflow_addons.layers import InstanceNormalization
++from baselines.atlasgan.third_party.tfa import SpectralNormalization  # [bgr] was tensorflow_addons.layers
++from baselines.atlasgan.third_party.tfa import InstanceNormalization  # [bgr] was tensorflow_addons.layers
+ 
+ from .film import FiLM
+ from .trilinear import TrilinearResizeLayer
+ 
+-import sys
+-
+-sys.path.append('./ext/voxelmorph/')
+-sys.path.append('./ext/neurite-master/')
+-sys.path.append('./ext/pynd-lib/')
+-sys.path.append('./ext/pytools-lib/')
+-
+-from neurite.tf.layers import LocalParamWithInput
+-from neurite.tf.layers import MeanStream_old as MeanStream
+-from voxelmorph.tf.layers import SpatialTransformer, VecInt, RescaleTransform
++# [bgr] removed: import sys and the four sys.path.append('./ext/...') lines (no bundled voxelmorph / neurite)
++
++from baselines.atlasgan.vxm_ops import LocalParamWithInput  # [bgr] was neurite.tf.layers
++from baselines.atlasgan.vxm_ops import MeanStreamOld as MeanStream  # [bgr] was neurite.tf.layers.MeanStream_old
++from baselines.atlasgan.vxm_ops import SpatialTransformer, VecInt, RescaleTransform  # [bgr] was voxelmorph.tf.layers
+ 
+ 
+ # ----------------------------------------------------------------------------
+@@ -171,6 +169,13 @@
+         n_condns: int
+             Number of conditions if training conditionally.
+     """
++    # [bgr] Half-resolution grid of the template branch, from input_resolution (upstream hardcodes
++    # [bgr] (80, 96, 80, 8), i.e. a 160x192x160 input); four stride-2 levels need sizes divisible by 16.
++    half = tuple(int(d) // 2 for d in input_resolution[:3])  # [bgr]
++    if any(int(d) % 16 for d in input_resolution[:3]):  # [bgr]
++        raise ValueError(  # [bgr]
++            'input_resolution %s: spatial sizes must be divisible by 16' % (input_resolution,))  # [bgr]
++
+     image_inputs = tf.keras.layers.Input(shape=input_resolution)
+     atlas_inputs = tf.keras.layers.Input(shape=input_resolution)
+ 
+@@ -211,14 +216,14 @@
+     elif atlas_model == 'voxelmorph' and conditional is True:
+         # vxm conditional model:
+         # TODO: fix hardcoding
+-        condn_emb_vxm = KL.Dense((80*96*80*8), activation='elu')(condn)
+-        condn_emb_vxm = KL.Reshape((80, 96, 80, 8))(condn_emb_vxm)
++        condn_emb_vxm = KL.Dense(int(np.prod(half)) * 8, activation='elu')(condn)  # [bgr] was (80*96*80*8)
++        condn_emb_vxm = KL.Reshape(half + (8,))(condn_emb_vxm)  # [bgr] was (80, 96, 80, 8)
+ 
+         # Atlas sharpening branch:
+         dec_out = conv_dec(
+             condn_emb_vxm,  # vxm optimized parameters
+             8,
+-            (80, 96, 80, 8),
++            half + (8,),  # [bgr] was (80, 96, 80, 8)
+             2,
+             [3, 3, 3],
+             8,
+@@ -257,7 +262,7 @@
+         # Input layer of decoder: learned parameter vector
+         const_vec = KL.Lambda(const_inp)(condn)  # use condn to get batch info
+         condn_emb_vxm = KL.Dense(
+-            (80 * 96 * 80 * 8),
++            int(np.prod(half)) * 8,  # [bgr] was (80 * 96 * 80 * 8)
+             kernel_initializer=tf.keras.initializers.RandomNormal(
+                 mean=0.0,
+                 stddev=0.02,
+@@ -269,7 +274,7 @@
+         )(const_vec)
+ 
+         # Reshape to feature map and FiLM for convolutional processing:
+-        condn_emb_vxm = KL.Reshape((80, 96, 80, 8))(condn_emb_vxm)
++        condn_emb_vxm = KL.Reshape(half + (8,))(condn_emb_vxm)  # [bgr] was (80, 96, 80, 8)
+         condn_emb_vxm = FiLM(init=init)([condn_emb_vxm, condn_vec])
+ 
+         # 5 ResBlocks at lower resolution:
+@@ -293,7 +298,7 @@
+             sres,
+             condn_vec,
+             8,
+-            (80, 96, 80, 8),
++            half + (8,),  # [bgr] was (80, 96, 80, 8)
+             2,
+             [3, 3, 3],
+             8,
+@@ -320,7 +325,7 @@
+         # Input layer of decoder: learned parameter vector
+         const_vec = KL.Lambda(const_inp)(image_inputs)  # use ip for batch info
+         condn_emb_vxm = KL.Dense(
+-            (80 * 96 * 80 * 8),
++            int(np.prod(half)) * 8,  # [bgr] was (80 * 96 * 80 * 8)
+             kernel_initializer=tf.keras.initializers.RandomNormal(
+                 mean=0.0,
+                 stddev=0.02,
+@@ -331,7 +336,7 @@
+             ),
+         )(const_vec)
+ 
+-        condn_emb_vxm = KL.Reshape((80, 96, 80, 8))(condn_emb_vxm)
++        condn_emb_vxm = KL.Reshape(half + (8,))(condn_emb_vxm)  # [bgr] was (80, 96, 80, 8)
+ 
+         # 5 ResBlocks at lower resolution:
+         s1 = conv_block(
+@@ -354,7 +359,7 @@
+             sres,
+             condn_vec,
+             8,
+-            (80, 96, 80, 8),
++            half + (8,),  # [bgr] was (80, 96, 80, 8)
+             2,
+             [3, 3, 3],
+             8,
+--- a/src/losses.py
++++ b/baselines/atlasgan/third_party/atlasgan_neeldey/losses.py
+@@ -1,12 +1,10 @@
++# [bgr] Modified from neel-dey/Atlas-GAN src/losses.py at commit 4f30012 (MIT License, see LICENSE here).
++# [bgr] Changes are marked with '[bgr]' and listed in README.md; UPSTREAM.diff = diff vs upstream.
++# [bgr] Upstream: https://github.com/neel-dey/Atlas-GAN/blob/4f30012d742432c9f565c1676a2fce1342a61e1f/src/losses.py
+ import tensorflow as tf
+-import sys
++# [bgr] removed: import sys and the four sys.path.append('./ext/...') lines (no bundled voxelmorph / neurite)
+ 
+-sys.path.append('./ext/voxelmorph/')
+-sys.path.append('./ext/neurite-master/')
+-sys.path.append('./ext/pynd-lib/')
+-sys.path.append('./ext/pytools-lib/')
+-
+-from voxelmorph.tf.losses import Grad, NCC, NonSquareNCC
++from baselines.atlasgan.vxm_ops import Grad, NCC, NonSquareNCC  # [bgr] was voxelmorph.tf.losses
+ 
+ loss_object = tf.keras.losses.MeanSquaredError()  # used for GAN + def. reg.
+ loss_object_NCC = NCC(win=[9]*3)  # used for registration
+--- a/src/discriminator_augmentations.py
++++ b/baselines/atlasgan/third_party/atlasgan_neeldey/discriminator_augmentations.py
+@@ -1,3 +1,6 @@
++# [bgr] Modified from neel-dey/Atlas-GAN src/discriminator_augmentations.py at commit 4f30012 (MIT License, see LICENSE here).
++# [bgr] Changes are marked with '[bgr]' and listed in README.md; UPSTREAM.diff = diff vs upstream.
++# [bgr] Upstream: https://github.com/neel-dey/Atlas-GAN/blob/4f30012d742432c9f565c1676a2fce1342a61e1f/src/discriminator_augmentations.py
+ """
+ Functions for Differentiable Discriminator Augmentation.
+ 
+@@ -10,16 +13,18 @@
+ 
+ 
+ @tf.function
+-def disc_augment(image_batch, flip_choice, intensity_mods=False):
++def disc_augment(image_batch, flip_choice, lr_u, shifts, intensity_mods=False):  # [bgr] + lr_u, shifts
+     """
+     Return augmented training arrays. Args:
+         image_batch: tf tensor of batch to augment
+         flip_choice: tf tensor containing (int) choice of flip augmentation.
++        lr_u: [bgr] float32 [1] uniform draw in [0, 1); left-right flip when > 0.5 (drawn by the caller).
++        shifts: [bgr] int32 [B, 3] translations in voxels along axes 1-3 (drawn by the caller).
+         intensity_mods: bool indicating whether to use intensity augmentation.
+     """
+ 
+     # 50% of the time do random left-right reflections:
+-    if tf.random.uniform((1,)) > 0.5:
++    if lr_u > 0.5:  # [bgr] was: if tf.random.uniform((1,)) > 0.5:
+         image_batch = tf.reverse(image_batch, axis=[3])
+ 
+     # Other flips
+@@ -34,55 +39,29 @@
+         image_batch = tf.reverse(tf.reverse(image_batch, axis=[2]), axis=[1])
+ 
+     # Random Intensity:
+-    if intensity_mods:
+-        image_batch = rand_brightness(image_batch)
+-        image_batch = rand_saturation(image_batch)
+-        image_batch = rand_contrast(image_batch)
++    if intensity_mods:  # [bgr] never enabled upstream (train_script.py passes False); functions removed
++        raise NotImplementedError('intensity_mods=True is not supported')  # [bgr]
+ 
+     # Random Translation:
+-    image_batch = rand_translation(image_batch)
++    image_batch = rand_translation(image_batch, shifts)  # [bgr] explicit shifts
+ 
+     return image_batch
+ 
+ 
+-@tf.function
+-def rand_brightness(x):
+-    magnitude = tf.random.uniform([tf.shape(x)[0], 1, 1, 1, 1]) - 0.5
+-    x = x + magnitude
+-    return x
++# [bgr] removed: rand_brightness, rand_saturation, rand_contrast (intensity augmentation, unused)
+ 
+ 
+ @tf.function
+-def rand_saturation(x):
+-    magnitude = tf.random.uniform([tf.shape(x)[0], 1, 1, 1, 1]) * 2
+-    x_mean = tf.reduce_mean(x, axis=-1, keepdims=True)
+-    x = (x - x_mean) * magnitude + x_mean
+-    return x
+-
+-
+-@tf.function
+-def rand_contrast(x):
+-    magnitude = tf.random.uniform([tf.shape(x)[0], 1, 1, 1, 1]) + 0.5
+-    x_mean = tf.reduce_mean(x, axis=[1, 2, 3, 4], keepdims=True)
+-    x = (x - x_mean) * magnitude + x_mean
+-    return x
+-
+-
+-@tf.function
+-def rand_translation(x, ratio=0.05):
++def rand_translation(x, shifts, ratio=0.05):  # [bgr] explicit shifts int32 [B, 3]
+     batch_size = tf.shape(x)[0]
+     image_size = tf.shape(x)[1:4]
+     shift = tf.cast(tf.cast(image_size, tf.float32) * ratio + 0.5, tf.int32)
+ 
+-    translation_x = tf.random.uniform(
+-        [batch_size, 1], -shift[0], shift[0] + 1, dtype=tf.int32,
+-    )
+-    translation_y = tf.random.uniform(
+-        [batch_size, 1], -shift[1], shift[1] + 1, dtype=tf.int32,
+-    )
+-    translation_z = tf.random.uniform(
+-        [batch_size, 1], -shift[2], shift[2] + 1, dtype=tf.int32,
+-    )
++    # [bgr] The translations are drawn by the caller, uniform in [-shift, shift] (baselines/atlasgan/data.py);
++    # [bgr] upstream: tf.random.uniform([batch_size, 1], -shift[d], shift[d] + 1, dtype=tf.int32) per axis.
++    translation_x = shifts[:, 0:1]  # [bgr]
++    translation_y = shifts[:, 1:2]  # [bgr]
++    translation_z = shifts[:, 2:3]  # [bgr]
+ 
+     grid_x = tf.clip_by_value(
+         (tf.expand_dims(tf.range(image_size[0], dtype=tf.int32), 0) +
+--- a/src/film.py
++++ b/baselines/atlasgan/third_party/atlasgan_neeldey/film.py
+@@ -1,3 +1,6 @@
++# [bgr] Copied from neel-dey/Atlas-GAN src/film.py at commit 4f30012 (MIT License, see LICENSE here).
++# [bgr] Unchanged apart from these three header lines (README.md; UPSTREAM.diff = diff vs upstream).
++# [bgr] Upstream: https://github.com/neel-dey/Atlas-GAN/blob/4f30012d742432c9f565c1676a2fce1342a61e1f/src/film.py
+ """
+ Implementation of FiLM layers with layout inspired by:
+ https://github.com/jacenkow/inside/blob/master/inside/layers.py
+--- a/src/trilinear.py
++++ b/baselines/atlasgan/third_party/atlasgan_neeldey/trilinear.py
+@@ -1,3 +1,6 @@
++# [bgr] Copied from neel-dey/Atlas-GAN src/trilinear.py at commit 4f30012 (MIT License, see LICENSE here).
++# [bgr] Unchanged apart from these three header lines (README.md; UPSTREAM.diff = diff vs upstream).
++# [bgr] Upstream: https://github.com/neel-dey/Atlas-GAN/blob/4f30012d742432c9f565c1676a2fce1342a61e1f/src/trilinear.py
+ """Adapted from
+ https://github.com/NifTK/NiftyNet/blob/
+ 935bf4334cd00fa9f9d50f6a95ddcbfdde4031e0/niftynet/layer/linear_resize.py
+--- a/src/optimizers.py
++++ b/baselines/atlasgan/third_party/atlasgan_neeldey/optimizers.py
+@@ -1,3 +1,6 @@
++# [bgr] Copied from neel-dey/Atlas-GAN src/optimizers.py at commit 4f30012 (MIT License, see LICENSE here).
++# [bgr] Unchanged apart from these three header lines (README.md; UPSTREAM.diff = diff vs upstream).
++# [bgr] Upstream: https://github.com/neel-dey/Atlas-GAN/blob/4f30012d742432c9f565c1676a2fce1342a61e1f/src/optimizers.py
+ """
+ Initialize GAN optimizers.
+ """
