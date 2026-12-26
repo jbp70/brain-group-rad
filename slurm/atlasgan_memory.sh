@@ -142,6 +142,8 @@ if [ "$BGR_DRY_RUN" != "1" ]; then
     export SINGULARITYENV_TMPDIR="$TMPDIR"
     export SINGULARITYENV_KERAS_HOME="$KERAS_HOME"
     export SINGULARITYENV_CUDA_CACHE_PATH="$CUDA_CACHE_PATH"
+    export MPLCONFIGDIR="$SCRATCH/mplconfig"    # matplotlib config/font cache: never in $HOME
+    export SINGULARITYENV_MPLCONFIGDIR="$MPLCONFIGDIR"
     export SINGULARITYENV_PYTHONDONTWRITEBYTECODE=1
     echo "host $(hostname)  job $JOB  repo $REPO ($BGR_REPO_SHA)  data $DATA  $(date -Is)"
     nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || true

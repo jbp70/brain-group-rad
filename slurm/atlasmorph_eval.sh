@@ -49,6 +49,8 @@ set -uo pipefail
 PROJ=${PROJ:-/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg}
 REPO=${REPO:-$PROJ/brain-group-rad}
 SIF=${SIF:-/autofs/space/crater_001/users/jn85/Singularity_Files/tf10_nv.sif}
+export MPLCONFIGDIR=$PROJ/scratch/mplconfig    # matplotlib config/font cache (decomp report plot): never in $HOME
+export SINGULARITYENV_MPLCONFIGDIR=$MPLCONFIGDIR
 PROCESSED=${PROCESSED:-$PROJ/data/processed/mindboggle}
 JOB_ID=${SLURM_JOB_ID:-manual}
 R=$PROJ/results
