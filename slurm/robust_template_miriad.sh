@@ -41,8 +41,13 @@
 #   RT_ARGS          extra mri_robust_template flags, appended to the preset (e.g. "--maxit 8")
 #   RUNNER           container (default) | host
 #   KEEP_WORK=1      also keep the tool's images (template, mapped scans) per patient
+#   SELFTEST_ONLY=1  only the self-test (no groups, no patients, nothing written to OUT): exit 0 if it
+#                    passed, 3 if not
 #   SKIP_SELFTEST=1, FREESURFER_HOME (default /usr/local/freesurfer/dev), SIF, REPO, PROJ
 #
+# Self-test only (about 5-10 min; it runs 2 patients at a time with 1 thread each):
+#   SELFTEST_ONLY=1 sbatch --job-name=bgr-rt-selftest --cpus-per-task=4 --mem=16G --time=00:45:00 \
+#       slurm/robust_template_miriad.sh
 # Smoke (3 patients, both types, separate output root):
 #   OUT=$PROJ/results/robust_template_smoke/predict_miriad PATIENTS="miriad_256_AD_F miriad_219_HC_M miriad_189_AD_M" \
 #       sbatch --cpus-per-task=4 --mem=32G --time=03:00:00 slurm/robust_template_miriad.sh
@@ -81,13 +86,24 @@ case "$RUNNER" in
     *) echo "RUNNER must be container or host, got $RUNNER" >&2; exit 2 ;;
 esac
 JOB_START=$(date +%s)
-mkdir -p "$OUT"
 # numpy in the wrapper single-threaded; the tool gets OMP_NUM_THREADS=$THREADS from the wrapper
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export TMPDIR=${TMPDIR:-/scratch/${SLURM_JOB_ID:-$$}}
 mkdir -p "$TMPDIR"
 echo "start $(date '+%F %T')  host $(hostname)  job ${SLURM_JOB_ID:-none}  cpus $CPUS  repo $(git -C "$REPO" log --oneline -1 2>/dev/null || echo "$REPO (frozen copy)")"
 echo "FreeSurfer $FREESURFER_HOME ($(cat "$FREESURFER_HOME/build-stamp.txt" 2>/dev/null || echo no build-stamp.txt))"
+if [ "${SELFTEST_ONLY:-0}" = "1" ]; then
+    echo "== self-test only (SELFTEST_ONLY=1: no groups, no patients) $(date '+%F %T')  runner $RUNNER"
+    "${RUN[@]}" baselines/robust_template/run_robust_template.py --self-test --fs-home "$FREESURFER_HOME" </dev/null
+    rc=$?
+    el=$(( $(date +%s) - JOB_START ))
+    printf 'JOB TIMING: end %s, whole job %dh %02dm %02ds wall on %s CPUs\n' \
+        "$(date '+%F %T')" $((el / 3600)) $((el % 3600 / 60)) $((el % 60)) "$CPUS"
+    [ $rc -eq 0 ] || { echo "self-test FAILED"; exit 3; }
+    echo "exit status 0"
+    exit 0
+fi
+mkdir -p "$OUT"
 echo "types $TYPES  threads $THREADS  parallel groups $PARALLEL_GROUPS  runner $RUNNER  processed $PROCESSED  out $OUT"
 
 echo "== groups"

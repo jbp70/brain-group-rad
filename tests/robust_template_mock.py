@@ -32,6 +32,15 @@ Initialisation, as observed with FreeSurfer 7.4.1 / dev-20260312 on our scans an
             registration with --inittp 0: not modelled (exit 1). The log prints the tool's messages and
             4 iteration headers (3 low-resolution passes of iteration 1, then 2).
 
+Grid size, as the tool's Gaussian pyramid (pyramid_levels; FreeSurfer 7.4.1 and dev):
+  every registration   Registration::getGPLimits exits 1 when an axis has < 16 voxels
+  --inittp 0, > 2 inputs   without initial transforms MultiRegistration::computeTemplate registers
+            the first global iterations only down to pyramid level 3, and
+            Registration::computeMultiresRegistration exits 251 ("Input images have insufficient
+            resoltuion", sic) when the pyramid has fewer than 4 levels, i.e. when an axis has < 136
+            voxels. The default path (and --inittp k > 0) registers down to level 0: no such limit.
+  MOCK_RT_ANY_SIZE=1 (environment) skips both, for the small grids of fast unit tests.
+
 MOCK_RT_BUG (environment) injects one error for negative tests:
   inverse          the LTAs hold M^-1 (mapmov / mapmovhdr stay correct)
   vox2vox_as_ras   the LTAs hold the vox2vox matrix but say RAS2RAS
@@ -117,6 +126,39 @@ def to_rotation(m):
 
 
 INITTP0_DRIFT_MM = np.array([0.9, -1.2, 0.5])    # --inittp 0: common drift of the template frame (1.6 mm)
+GP_MIN_SIZE = 16          # Registration::computeMultiresRegistration: pyramid minimum size MINS (no --minsize)
+INITTP0_STOPRES = 3       # MultiRegistration::computeTemplate without initial transforms: maxres 3 first
+
+
+def pyramid_levels(shape, min_size=GP_MIN_SIZE):
+    """Levels of the Gaussian pyramid the tool builds to register two 1 mm images of this grid
+    (Registration::getGPLimits without a maximum size, then buildGPLimits): the full resolution plus
+    one level per halving of the smallest axis while the half stays above min_size. None when the
+    smallest axis is below min_size (getGPLimits exits)."""
+    smallest = min(int(s) for s in shape[:3])
+    if smallest < min_size:
+        return None
+    temp, sub = smallest // 2, 0
+    while temp > min_size:
+        temp //= 2
+        sub += 1
+    return sub + 1
+
+
+def size_error(shape, inittp, n, opts):
+    """(exit status, log lines) of the tool's pyramid-size checks for this run, or None (module docstring)."""
+    if os.environ.get("MOCK_RT_ANY_SIZE"):
+        return None
+    levels = pyramid_levels(shape)
+    if levels is None:
+        return 1, [" Input image is smaller than min dimension: %d < %d" % (min(shape[:3]), GP_MIN_SIZE)]
+    if inittp == 0 and n > 2 and not opts.get("nomulti") and not opts.get("iscaleonly") \
+            and levels - 1 < INITTP0_STOPRES:
+        return 251, [" MultiRegistration::initialAverageSet ", "    -- aligning image centroids (translation)",
+                     "Working on global iteration : 1", "  noxformits = 3", "Working on TP 1",
+                     " - running multi-resolutional registration on TP 1...",
+                     "error: Input images have insufficient resoltuion."]
+    return None
 
 
 def translation(t):
@@ -189,14 +231,18 @@ def main(argv):
         print("--inittp 0: No initialization, construct first mean from original TPs")
     elif inittp > 0:
         print("--inittp: Using TP %d as target for initialization" % inittp)
+    if inittp == 0 and n == 2:
+        print("ERROR: mock: 2 inputs with --inittp 0 are not registered by the tool (not modelled)")
+        return 1
+    err = size_error(shape, inittp, n, opts)        # the first registration checks its pyramid
+    if err is not None:
+        print("\n".join(err[1]))
+        return err[0]
     if not rigid and inittp != 0:                  # the affine initialisation to a time point fails
         if n == 2:
             print("error: LTAgetV2V: passed volumes did not have the info on i_to_r or r_to_i")
             return 252
         print("vnl_svd<T>::inverse(): zero matrix\nMatrixLog Error: exp(log(A)) = nan")
-        return 1
-    if inittp == 0 and n == 2:
-        print("ERROR: mock: 2 inputs with --inittp 0 are not registered by the tool (not modelled)")
         return 1
     init_tp = 1 + int(sum(float(x.mean()) for x in data) * 1e6) % n
     if inittp < 0:

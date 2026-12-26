@@ -105,8 +105,10 @@ template_construction_s).
 
 Self-test (--self-test, first step of every cluster job): synthetic skull-stripped phantoms on a
 RAS-aligned 1 mm grid like the processed data, scans with known rigid (rigid run) or affine (affine
-run) maps, rigid: 5 scans in patients of 2 and 3 scans (the tool's halfway and iterative paths),
-affine: 7 scans in patients of 3 and 4 (the iterative path with --inittp 0, as MIRIAD), run
+run) maps, rigid: 5 scans in patients of 2 and 3 scans (the tool's halfway and iterative paths) on a
+56 x 64 x 48 grid, affine: 7 scans in patients of 3 and 4 (the iterative path with --inittp 0, as
+MIRIAD) on a 144 x 160 x 152 grid (with --inittp 0 the tool's first registrations stop at its pyramid
+level 3, which needs >= 136 voxels per axis: SELFTEST_GRIDS), run
 through the production patient-level code and presets with the real binary: all checks above, plus
 the known maps recovered by composition (subject j -> i through the template), a wrong-direction
 control that the checks must reject, no scan left untransformed (no fixed time point; affine: in the
@@ -904,9 +906,11 @@ def _rotation(angles):
             @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]]))
 
 
-def synthetic_base(rng, shape):
+def synthetic_base(rng, shape, blob_scale=1.0):
     """Skull-stripped-like phantom in [0, 1]: random smooth blobs on a tissue floor inside an
-    ellipsoid (sharp brain boundary, zero background) and 4 labels (intensity quantile bins)."""
+    ellipsoid (sharp brain boundary, zero background) and 4 labels (intensity quantile bins). The
+    ellipsoid and the blob positions scale with the grid; blob_scale multiplies the blob widths (2-5
+    voxels), so a larger grid can carry the same design (1.0: the original phantom, draw for draw)."""
     xx = np.indices(shape).astype(np.float64)
     c = (np.asarray(shape, np.float64) - 1) / 2.0
     radii = np.asarray(shape, np.float64) * np.array([0.31, 0.33, 0.30])
@@ -916,7 +920,7 @@ def synthetic_base(rng, shape):
     for _ in range(40):
         ctr = c + rng.uniform(-0.8, 0.8, 3) * radii
         blob += rng.uniform(0.3, 1.0) * np.exp(-((xx - ctr[:, None, None, None]) ** 2).sum(0)
-                                               / (2.0 * rng.uniform(2.0, 5.0) ** 2))
+                                               / (2.0 * (blob_scale * rng.uniform(2.0, 5.0)) ** 2))
     img = (0.25 + blob / blob.max()) * inside
     img /= img.max()
     lab = np.zeros(shape, np.int32)
@@ -988,6 +992,17 @@ SELFTEST_GROUPS = {"rigid": (("PA", ["S0_T1w", "S1_T1w"]), ("PB", ["S2_T1w", "S3
                               ("PB", ["S3_T1w", "S4_T1w", "S5_T1w", "S6_T1w"]))}
 SELFTEST_PATHS = {"rigid": "2 scans: halfway path, 3 scans: iterative",
                   "affine": "3 and 4 scans: iterative path with --inittp 0"}
+# Phantom grid per type: RAS-aligned 1 mm like the processed data, origin = RAS of voxel 0 (grid centre at
+# RAS (-2.5, -6.5, 2.5)), blob_scale of synthetic_base, random seed. With --inittp 0 (affine) the tool has
+# no initial transforms, so the registrations of its first template iterations stop at pyramid level 3
+# (MultiRegistration::computeTemplate: maxres 3 in the 3 passes of iteration 1, 2 in iteration 2, then 0),
+# and Registration::computeMultiresRegistration exits ("Input images have insufficient resoltuion", rc 251)
+# unless the Gaussian pyramid has >= 4 levels: getGPLimits halves the smallest axis while it stays above 16
+# voxels, which needs >= 136 voxels on every axis (144 leaves 8). The rigid default path registers down to
+# level 0 only (initialXforms, then template iterations from those transforms): any grid >= 16^3.
+SELFTEST_GRIDS = {"rigid": {"shape": (56, 64, 48), "origin": (-30.0, -38.0, -21.0), "blob_scale": 1.0, "seed": 0},
+                  "affine": {"shape": (144, 160, 152), "origin": (-74.0, -86.0, -73.0), "blob_scale": 2.5,
+                             "seed": 1}}
 
 
 def self_test(tool, keep=False):
@@ -1003,12 +1018,16 @@ def self_test(tool, keep=False):
     t_start = time.time()
     tmp = tempfile.mkdtemp(prefix="rt_selftest_", dir=_scratch_root())
     log("self-test in %s; %s: %s" % (tmp, tool.binary, tool.version()))
-    rng = np.random.RandomState(0)
-    shape = (56, 64, 48)
-    affine = np.eye(4)
-    affine[:3, 3] = (-30.0, -38.0, -21.0)       # RAS-aligned 1 mm grid, origin off the grid centre
-    base, lab = synthetic_base(rng, shape)
     for ttype in ("rigid", "affine"):
+        grid = SELFTEST_GRIDS[ttype]
+        shape = tuple(int(s) for s in grid["shape"])
+        affine = np.eye(4)
+        affine[:3, 3] = grid["origin"]          # RAS-aligned 1 mm grid, origin off the grid centre
+        if no_init(PRESETS[ttype]):
+            log("%s phantoms: %d x %d x %d voxels, 1 mm (--inittp 0: the tool's first registrations stop at its "
+                "pyramid level 3, which needs >= 136 voxels per axis)" % ((ttype,) + shape))
+        rng = np.random.RandomState(grid["seed"])
+        base, lab = synthetic_base(rng, shape, grid["blob_scale"])
         groups = SELFTEST_GROUPS[ttype]
         proc = os.path.join(tmp, "processed_" + ttype)
         truth = synthetic_processed(proc, base, lab, affine, rng, sum(len(m) for _, m in groups), ttype)
@@ -1129,7 +1148,8 @@ def self_test(tool, keep=False):
             if r.returncode != 0:
                 log(r.stdout.decode(errors="replace")[-2000:])
         pd = {k: (v["pair_metrics"]["pair_dice"]["mean"] if v else float("nan")) for k, v in ev.items()}
-        # exact maps give ~0.88 here (labels resampled twice by nearest neighbour), identity ~0.35
+        # exact maps give ~0.89 here (labels resampled twice by nearest neighbour), identity ~0.33; affine (larger
+        # phantom, larger label regions): ~0.95, identity ~0.60
         check("%s: python -m evaluation run --matrices: pair Dice > max(0.7, identity + 0.2)" % ttype,
               ev["rt"] is not None and pd["rt"] > max(0.7, pd["identity"] + 0.2),
               "%.4f vs identity %.4f" % (pd["rt"], pd["identity"]))

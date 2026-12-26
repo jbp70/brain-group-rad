@@ -281,6 +281,23 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(RT.flag_value(["--inittp", "3", "--maxit", "8", "--inittp", "0"], "--inittp"), "0")
         self.assertIsNone(RT.flag_value(["--maxit", "8", "--inittp"], "--inittp"))
 
+    def test_mock_pyramid_levels(self):
+        """The stand-in's model of the tool's Gaussian pyramid (Registration::getGPLimits: halve the
+        smallest axis while the half stays above 16): --inittp 0 starts at level 3, so it needs 4 levels,
+        i.e. >= 136 voxels on every axis. The self-test's affine grid has them, with 8 voxels to spare."""
+        self.assertIsNone(RTM.pyramid_levels((15, 64, 64)))           # getGPLimits exits
+        self.assertEqual(RTM.pyramid_levels((16, 64, 64)), 1)
+        self.assertEqual(RTM.pyramid_levels((56, 64, 48)), 2)         # the rigid phantoms: 48 -> 24
+        self.assertEqual(RTM.pyramid_levels((160, 224, 192)), 4)      # MIRIAD: 160 -> 80 -> 40 -> 20
+        self.assertEqual(RTM.pyramid_levels((272, 272, 272)), 5)
+        need = RTM.INITTP0_STOPRES + 1
+        self.assertEqual([s for s in range(16, 400) if RTM.pyramid_levels((s, 300, 300)) >= need][0], 136)
+        self.assertEqual(RTM.pyramid_levels((300, 135, 300)), need - 1)      # any axis counts
+        shape = RT.SELFTEST_GRIDS["affine"]["shape"]
+        self.assertGreaterEqual(RTM.pyramid_levels(shape), need)
+        self.assertGreaterEqual(min(shape) - 136, 8)
+        self.assertLess(RTM.pyramid_levels(RT.SELFTEST_GRIDS["rigid"]["shape"]), need)   # rigid: no --inittp 0
+
     def test_python38_syntax(self):
         for path in (WRAPPER, MOCK, os.path.abspath(__file__)):
             with open(path) as f:
@@ -355,16 +372,25 @@ class TestFrame(unittest.TestCase):
         self.assertEqual(RT.centrality_mm(fv, np.zeros(shape, bool), [1.0, 1.0, 1.0]), (None, None))
 
 
+def small_affine_selftest():
+    """The self-test with its affine part on the rigid phantom grid (56 x 64 x 48), fast, for tests of the
+    checks themselves; the real binary rejects --inittp 0 on this grid, so it needs MOCK_RT_ANY_SIZE."""
+    grid = dict(RT.SELFTEST_GRIDS["rigid"], seed=RT.SELFTEST_GRIDS["affine"]["seed"])
+    return mock.patch.dict(RT.SELFTEST_GRIDS, {"affine": grid})
+
+
 @unittest.skipIf(SH is None, "sh not available (stand-in binary)")
 class TestMockRuns(unittest.TestCase):
-    """Patient-level mode and self-test against the numpy stand-in."""
+    """Patient-level mode and self-test against the numpy stand-in. The small grids of these tests are
+    below the tool's minimum for --inittp 0, so the stand-in's size check is off (MOCK_RT_ANY_SIZE)
+    except in the tests that are about it."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="rt_mock_")
         self.fs = make_fs_home(os.path.join(self.tmp, "fs"))
         self.scratch = os.path.join(self.tmp, "scratch")
         os.makedirs(self.scratch)
-        self._env = env_vars(TMPDIR=self.scratch, MOCK_RT_BUG=None, MOCK_RT_ARGV_LOG=None)
+        self._env = env_vars(TMPDIR=self.scratch, MOCK_RT_BUG=None, MOCK_RT_ARGV_LOG=None, MOCK_RT_ANY_SIZE="1")
         self._env.__enter__()
 
     def tearDown(self):
@@ -397,29 +423,34 @@ class TestMockRuns(unittest.TestCase):
         return types.SimpleNamespace(**a)
 
     def test_self_test_passes_with_the_stand_in(self):
+        """The production self-test fixture, with the stand-in's size check on (as the real binary): its
+        affine phantoms are large enough for the tool's --inittp 0 path."""
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), env_vars(MOCK_RT_ANY_SIZE=None):
             ok = RT.self_test(RT.RobustTemplate(self.fs))
         self.assertTrue(ok, buf.getvalue()[-4000:])
         out = buf.getvalue()
         self.assertIn("SELF-TEST PASSED", out)
         self.assertNotIn(" FAIL ", out)
         self.assertEqual(os.listdir(self.scratch), [])          # self-test and tool scratch removed
+        self.assertIn("affine phantoms: %d x %d x %d voxels, 1 mm" % RT.SELFTEST_GRIDS["affine"]["shape"], out)
         # affine: --inittp 0 path in the tool's log, the frame offset logged and removed
+        c = np.add(RT.SELFTEST_GRIDS["affine"]["origin"], RTM.INITTP0_DRIFT_MM)
         for g in ("PA", "PB"):
             for name in ("the tool ran its no-initialisation path", "the common translation of the maps was removed",
                          "frame: with c removed", "no fixed time point; linear part"):
                 self.assertTrue(any(ln.startswith("affine %s: " % g) and name in ln and " PASS " in ln
                                     for ln in out.splitlines()), (g, name))
-            # = RAS of voxel 0 of the self-test grid (-30, -38, -21) + the stand-in's drift (0.9, -1.2, 0.5)
-            self.assertIn("affine %s: the tool's template frame is offset by c = (-29.10, -39.20, -20.50) mm" % g, out)
+            # = RAS of voxel 0 of the affine grid (-74, -86, -73) + the stand-in's drift (0.9, -1.2, 0.5)
+            self.assertIn("affine %s: the tool's template frame is offset by c = (%.2f, %.2f, %.2f) mm"
+                          % ((g,) + tuple(c)), out)
 
     def test_self_test_rejects_convention_errors(self):
         for bug, expect in (("inverse", "== vox2ras of the tool's --mapmovhdr scans"),
                             ("vox2vox_as_ras", "== vox2ras of the tool's --mapmovhdr scans"),
                             ("geom", "src geometry == NIfTI affine"),
                             ("fixtp", "no fixed time point")):
-            with self.subTest(bug=bug), env_vars(MOCK_RT_BUG=bug):
+            with self.subTest(bug=bug), env_vars(MOCK_RT_BUG=bug), small_affine_selftest():
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     ok = RT.self_test(RT.RobustTemplate(self.fs))
@@ -584,7 +615,7 @@ class TestMockRuns(unittest.TestCase):
                 self.assertEqual(sorted(os.listdir(os.path.join(out, "robust_template_affine", "PA"))), ["fields_failed"])
 
     def test_self_test_fails_without_the_shift(self):
-        with mock.patch.object(RT, "common_translation", lambda maps, b: np.zeros(3)):
+        with mock.patch.object(RT, "common_translation", lambda maps, b: np.zeros(3)), small_affine_selftest():
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 ok = RT.self_test(RT.RobustTemplate(self.fs))
@@ -611,6 +642,27 @@ class TestMockRuns(unittest.TestCase):
         work = os.path.join(out, "_robust_template_work", "affine")
         self.assertTrue(os.path.isfile(os.path.join(work, "PA", "run_info.json")))
         self.assertIn("needs >= 3", _read(os.path.join(work, "PB", "error.txt")))
+
+    def test_too_small_affine_phantoms_fail_like_the_tool(self):
+        """The previous fixture (affine phantoms 56 x 64 x 48) with the stand-in's size check on fails as
+        the real binary did in job 10843719: the rigid part passes on that grid (default path, registered
+        down to pyramid level 0 only), both affine patients stop in the tool at the first registration of
+        the --inittp 0 path (rc 251, "insufficient resoltuion")."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), env_vars(MOCK_RT_ANY_SIZE=None), small_affine_selftest():
+            ok = RT.self_test(RT.RobustTemplate(self.fs))
+        self.assertFalse(ok)
+        out = buf.getvalue()
+        fails = [ln for ln in out.splitlines() if " FAIL " in ln]
+        self.assertTrue(fails and all(ln.startswith("affine") for ln in fails), "\n".join(fails))
+        for g in ("PA", "PB"):
+            self.assertTrue(any(ln.startswith("affine %s: tool ran and the outputs were converted" % g)
+                                for ln in fails), g)
+            self.assertIn("%s FAILED: RuntimeError: mri_robust_template failed (rc 251" % g, out)
+        for msg in ("running multi-resolutional registration on TP 1",
+                    "error: Input images have insufficient resoltuion."):
+            self.assertIn(msg, out)
+        self.assertIn("SELF-TEST FAILED", out)
 
     def test_affine_without_inittp0_fails_like_the_tool(self):
         """The stand-in fails the affine initialisation to a time point like the real tool (rc 1 MatrixLog
@@ -868,6 +920,19 @@ class TestSlurmStubRuns(unittest.TestCase):
         r, calls = self.run_script(TYPES="rigid", RUNNER="host", SKIP_SELFTEST="1", PARALLEL_GROUPS="3")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--parallel-groups 3", calls[1])
+
+    def test_selftest_only(self):
+        r, calls = self.run_script(SELFTEST_ONLY="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(calls, ["baselines/robust_template/run_robust_template.py --self-test --fs-home %s" % self.fs])
+        self.assertIn("== self-test only", r.stdout)
+        self.assertIn("JOB TIMING", r.stdout)
+        self.assertNotIn("sbatch slurm/eval_miriad.sh", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "results")))       # no groups, nothing in OUT
+        r, calls = self.run_script(SELFTEST_ONLY="1", STUB_FAIL="--self-test")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("self-test FAILED", r.stdout)
+        self.assertEqual(len(calls), 1)
 
     def test_failures(self):
         r, calls = self.run_script(TYPES="deformable")
