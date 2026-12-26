@@ -18,6 +18,20 @@ from <input folder>/selftest_truth_world.txt (written by the self-test; identity
 the template space is the mean of the inverse maps (rigid: projected onto a rotation), so no input
 keeps its own frame.
 
+Initialisation, as observed with FreeSurfer 7.4.1 / dev-20260312 on our scans and in the source:
+  default / --inittp k > 0   the tool registers to a time point first (MultiRegistration::
+            initialXforms); with --affine that fails: 2 inputs exit 252 ("LTAgetV2V"), more exit 1
+            ("MatrixLog Error"). Rigid: as above (template grid centred at input 1's centroid).
+  --inittp 0   no initial registration (MultiRegistration::initialAverageSet): the inputs' RAS
+            centroids (CostFunctions::centroid: intensity-weighted, 1-based voxel indices) are averaged
+            to cbar and mapped through the vox2ras once more, ncenter = V cbar, which becomes the
+            template's c_ras, while every map translates its input's centroid to ncenter instead of
+            cbar. So the template frame (template header and every LTA) is offset by D = ncenter - cbar
+            (the RAS of voxel 0 on an identity-cosine 1 mm grid) plus INITTP0_DRIFT_MM, the drift of
+            the template iterations; the scan-to-scan maps stay exact. The tool's 2-input path does no
+            registration with --inittp 0: not modelled (exit 1). The log prints the tool's messages and
+            4 iteration headers (3 low-resolution passes of iteration 1, then 2).
+
 MOCK_RT_BUG (environment) injects one error for negative tests:
   inverse          the LTAs hold M^-1 (mapmov / mapmovhdr stay correct)
   vox2vox_as_ras   the LTAs hold the vox2vox matrix but say RAS2RAS
@@ -102,6 +116,31 @@ def to_rotation(m):
     return out
 
 
+INITTP0_DRIFT_MM = np.array([0.9, -1.2, 0.5])    # --inittp 0: common drift of the template frame (1.6 mm)
+
+
+def translation(t):
+    out = np.eye(4)
+    out[:3, 3] = t
+    return out
+
+
+def centroid_1based(vol):
+    """CostFunctions::centroid: intensity-weighted voxel centroid with indices w + 1, h + 1, d + 1."""
+    w = np.asarray(vol, np.float64)
+    tot = w.sum()
+    return np.array([(w.sum(axis=tuple(k for k in range(3) if k != a)) * (np.arange(w.shape[a]) + 1.0)).sum() / tot
+                     for a in range(3)])
+
+
+def no_init_frame(data, v):
+    """MultiRegistration::initialAverageSet with --inittp 0: (ncenter = the template's c_ras, the offset
+    D = ncenter - cbar of the template frame), cbar = mean RAS centroid of the inputs."""
+    cbar = np.mean([(v @ np.r_[centroid_1based(x), 1.0])[:3] for x in data], axis=0)
+    ncenter = (v @ np.r_[cbar, 1.0])[:3]            # the centroid, already RAS, mapped through vox2ras again
+    return ncenter, ncenter - cbar
+
+
 def cubic_pull(vol, vox_map, shape):
     """vol sampled (cubic B-spline, 0 outside) at vox_map applied to every voxel of a grid of ``shape``."""
     g = np.indices(shape, dtype=np.float64).reshape(3, -1)
@@ -145,24 +184,53 @@ def main(argv):
         t = os.path.join(os.path.dirname(p), "selftest_truth_world.txt")
         truth.append(np.loadtxt(t) if os.path.isfile(t) else np.eye(4))
     rigid = not opts.get("affine", False)
+    inittp = int(opts["inittp"]) if "inittp" in opts else -1      # the tool's default -1: random pick
+    if inittp == 0:
+        print("--inittp 0: No initialization, construct first mean from original TPs")
+    elif inittp > 0:
+        print("--inittp: Using TP %d as target for initialization" % inittp)
+    if not rigid and inittp != 0:                  # the affine initialisation to a time point fails
+        if n == 2:
+            print("error: LTAgetV2V: passed volumes did not have the info on i_to_r or r_to_i")
+            return 252
+        print("vnl_svd<T>::inverse(): zero matrix\nMatrixLog Error: exp(log(A)) = nan")
+        return 1
+    if inittp == 0 and n == 2:
+        print("ERROR: mock: 2 inputs with --inittp 0 are not registered by the tool (not modelled)")
+        return 1
     init_tp = 1 + int(sum(float(x.mean()) for x in data) * 1e6) % n
-    print("Will use TP %d as random initial target (seed %d )." % (init_tp, 12345))
+    if inittp < 0:
+        print("Will use TP %d as random initial target (seed %d )." % (init_tp, 12345))
+    elif inittp > 0:
+        init_tp = inittp
     if bug == "fixtp":
         g = np.linalg.inv(truth[init_tp - 1])
     else:
         g = np.mean([np.linalg.inv(p) for p in truth], axis=0)
     if rigid:
         g = to_rotation(g)
+    if inittp == 0:
+        ncenter, offset = no_init_frame(data, v)
+        g = translation(offset + INITTP0_DRIFT_MM) @ g
     ms = [g @ p for p in truth]                          # input RAS -> template RAS
-    if n > 2:
+    if inittp == 0:
+        print(" MultiRegistration::initialAverageSet \n    -- aligning image centroids (translation)")
+        for it, change in ((1, 2.5), (1, 0.61), (1, 0.11), (2, 0.012)):
+            print("Working on global iteration : %d" % it)
+            print("Maxchange: %g" % change)
+    elif n > 2:
         print("Working on global iteration : 1")
         print("Maxchange: 0.0012")
-    gr = np.indices(shape, dtype=np.float64).reshape(3, -1)
-    w = data[0].reshape(-1).astype(np.float64)
-    cvox = (gr * w).sum(1) / max(w.sum(), 1e-12)
-    ctr = (ms[0] @ v @ np.r_[cvox, 1.0])[:3]
-    vt = v.copy()
-    vt[:3, 3] = ctr - v[:3, :3] @ (np.asarray(shape, float) / 2.0)
+    if inittp == 0:                                      # template grid: input 1's geometry, c_ras = ncenter
+        vt = v.copy()
+        vt[:3, 3] = ncenter - v[:3, :3] @ (np.asarray(shape, float) / 2.0)
+    else:
+        gr = np.indices(shape, dtype=np.float64).reshape(3, -1)
+        w = data[0].reshape(-1).astype(np.float64)
+        cvox = (gr * w).sum(1) / max(w.sum(), 1e-12)
+        ctr = (ms[0] @ v @ np.r_[cvox, 1.0])[:3]
+        vt = v.copy()
+        vt[:3, 3] = ctr - v[:3, :3] @ (np.asarray(shape, float) / 2.0)
     scales = [1.0 + 0.01 * i for i in range(n)]
     mapped = [cubic_pull(data[i], np.linalg.inv(v) @ np.linalg.inv(ms[i]) @ vt, shape) * scales[i] for i in range(n)]
     avg = np.mean(mapped, axis=0) if opts.get("average", "1") == "0" else np.median(mapped, axis=0)

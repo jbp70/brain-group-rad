@@ -25,18 +25,41 @@ eval_miriad.sh cannot evaluate it by mistake. The tool's images (template, mappe
 scratch folder under $TMPDIR and are deleted unless --keep-work (then copied to <work>/images/).
 
 Settings (PRESETS; --rt-args appends flags, which override earlier ones):
-    rigid   --average 1 --sat 4.685 --iscale           (6 DOF, the tool's default)
-    affine  --average 1 --sat 4.685 --iscale --affine  (12 DOF)
+    rigid   --average 1 --sat 4.685 --iscale                      (6 DOF, the tool's default)
+    affine  --average 1 --sat 4.685 --iscale --affine --inittp 0  (12 DOF)
   median template (the tool's default); Tukey saturation 4.685 (the FreeSurfer longitudinal base
   stream uses it for skull-stripped norm.mgz; --satit is meant for head scans) on skull-stripped,
   [0, 1]-normalised scans; a global intensity scale per scan (--iscale, as in the base stream);
-  initial time point = the tool's default random pick from an image-content seed (deterministic),
-  only used to initialise: no --inittp / --fixtp, the template is then iterated against the median
-  of all scans; the tool's default iterations (5 template iterations, stopped once every transform
-  changes by less than 0.03 mm; 2 scans: one halfway registration); no subsampling (the tool's
-  default; recon-all's 200 would not apply to a 160 x 224 x 192 grid). OMP_NUM_THREADS = --threads
-  (default 1): the tool only parallelises its initial registrations and the resampling over scans
-  (its template iterations run the registrations in an OpenMP critical section).
+  rigid: initial time point = the tool's default random pick from an image-content seed
+  (deterministic), only used to initialise: no --inittp / --fixtp, the template is then iterated
+  against the median of all scans; affine: --inittp 0, no initial registration to a time point (the
+  first template is the median of the scans aligned by their centroids, then the same iterations),
+  because the tool's affine initialisation to a time point fails on our scans (FreeSurfer 7.4.1 and
+  dev-20260312: "MatrixLog Error", exp(log A) = nan, with >= 3 scans; "LTAgetV2V" with 2). With
+  --inittp 0 the tool's 2-scan path registers nothing (mri_robust_template.cpp registers 2 scans only
+  with an initial time point), so such groups need >= 3 scans (MIRIAD: 4-12) and smaller ones fail
+  before the tool runs. The tool's default iterations (5 template iterations, stopped once every
+  transform changes by less than 0.03 mm; 2 scans: one halfway registration); no subsampling (the
+  tool's default; recon-all's 200 would not apply to a 160 x 224 x 192 grid). OMP_NUM_THREADS =
+  --threads (default 1): the tool only parallelises its initial registrations and the resampling over
+  scans (its template iterations run the registrations in an OpenMP critical section).
+
+Template frame with --inittp 0 (the affine preset). The tool's no-initialisation path
+(MultiRegistration::initialAverageSet) maps the mean RAS centroid of the scans through the vox2ras a
+second time, so its template frame (template header and every LTA) is shifted by the constant
+D = V(cbar) - cbar, on our 1 mm identity-cosine grid the RAS point of voxel (0, 0, 0), plus the drift
+of the template iterations; the scan-to-scan maps M_j^-1 M_i are not affected. The wrapper removes
+the common translation of the patient's maps, a pure choice of the template frame:
+    M_i' = T(-c) M_i,   c = Fbar^-1(b) - b,   Fbar = mean_i M_i^-1   (template -> scan, plain mean)
+with b = the mean over the scans of their intensity-weighted centroids (RAS mm, the tool's own
+centre). Then the plain mean of the atlas -> scan maps fixes the brain centre, mean_i M_i'^-1 b = b
+(zero centrality there; over a brain mask with centroid b this is the least-squares translation).
+c uses every scan and the brain, not the RAS origin, a grid corner or one scan's LTA, and it is
+equivariant, c(T(t) M) = c(M) + t, so the corrected maps do not depend on the tool's offset. The same
+T(-c) moves the tool's outputs into our atlas world wherever they are compared (template, --mapmov
+grid, --mapmovhdr header, LTA dst geometry). The linear part of the frame stays the tool's.
+Recorded in rt_check.json "frame" (c, b, the tool's template centre, centrality); keyed on the
+flags (--inittp 0), so the rigid preset is untouched.
 
 Transform convention. The tool reads the processed NIfTI files directly (no conversion, no
 conforming). It writes per scan an LTA of type LINEAR_RAS_TO_RAS: M_i maps scanner RAS points of
@@ -47,7 +70,8 @@ M_i^-1 V_T y). The template RAS frame is used as our atlas world, with our atlas
 grid V (atlas voxel x <-> template RAS point V x), so
 
     fwd_vox_i = V^-1 M_i^-1 V      (atlas voxel -> scan voxel, evaluation/fields.load_matrices)
-    inv_vox_i = V^-1 M_i V,  fwd_world_i = M_i^-1,  inv_world_i = M_i.
+    inv_vox_i = V^-1 M_i V,  fwd_world_i = M_i^-1,  inv_world_i = M_i
+(with --inittp 0, M_i' = T(-c) M_i in place of M_i, see above).
 
 FreeSurfer works in RAS like our grid, so unlike ANTs (LPS, ITK centre parameters) there are no
 sign flips; the only bridge is the processed grid's own affine V. V_T is not needed for the
@@ -68,6 +92,9 @@ Checks per patient (rt_check.json; thresholds in THRESHOLDS; any failure fails t
   template    NCC(our atlas, the tool's template resampled onto our grid by RAS) >= 0.95: our atlas
               lives in the tool's template space
   matrices    finite, det > 0; rigid: orthonormal linear part
+  frame       (--inittp 0 only) every scan's brain (voxels > 5 % of its maximum) lands inside the
+              atlas grid after the shift: min fraction >= 0.99 (an un-removed or wrong-sign shift
+              moves it out: D is ~176 mm on the MIRIAD grid); the uncorrected fraction is recorded
 
 Timing (run_info.json "timing"): robust_template_s = wall clock of the mri_robust_template call
 (registrations + template; it includes writing the template, the LTAs and 2 x n verification
@@ -77,14 +104,17 @@ patients run in parallel; conversion_s = our matrices, atlas and checks (not par
 template_construction_s).
 
 Self-test (--self-test, first step of every cluster job): synthetic skull-stripped phantoms on a
-RAS-aligned 1 mm grid like the processed data, 5 scans with known rigid (rigid run) or affine
-(affine run) maps, in two patients of 2 and 3 scans (the tool's halfway and iterative paths), run
-through the production patient-level code with the real binary: all checks above, plus the known
-maps recovered by composition (subject j -> i through the template), a wrong-direction control
-that the checks must reject, no scan left untransformed (no fixed time point), small centrality,
-the output layout, ``python -m evaluation run --matrices`` on one patient (registration improves
-pair Dice over identity) and the resume. Locally the tests run it against a numpy stand-in for the
-binary (tests/robust_template_mock.py).
+RAS-aligned 1 mm grid like the processed data, scans with known rigid (rigid run) or affine (affine
+run) maps, rigid: 5 scans in patients of 2 and 3 scans (the tool's halfway and iterative paths),
+affine: 7 scans in patients of 3 and 4 (the iterative path with --inittp 0, as MIRIAD), run
+through the production patient-level code and presets with the real binary: all checks above, plus
+the known maps recovered by composition (subject j -> i through the template), a wrong-direction
+control that the checks must reject, no scan left untransformed (no fixed time point; affine: in the
+linear part, the translation being the frame gauge), small centrality in the corrected frame, the
+tool's no-initialisation path in its log and its frame offset logged (affine), the output layout,
+``python -m evaluation run --matrices`` on one patient (registration improves pair Dice over
+identity) and the resume. Locally the tests run it against a numpy stand-in for the binary
+(tests/robust_template_mock.py).
 
 Python 3.8, numpy 1.21 / scipy 1.4 / nibabel 3.1 (tf10_nv.sif) or FreeSurfer's fspython:
     python baselines/robust_template/run_robust_template.py --self-test --fs-home /usr/local/freesurfer/dev
@@ -120,12 +150,14 @@ DEFAULT_FS_HOME = "/usr/local/freesurfer/dev"
 METHOD_PREFIX = "robust_template"
 PRESETS = {
     "rigid": ["--average", "1", "--sat", "4.685", "--iscale"],
-    "affine": ["--average", "1", "--sat", "4.685", "--iscale", "--affine"],
+    "affine": ["--average", "1", "--sat", "4.685", "--iscale", "--affine", "--inittp", "0"],
 }
 LTA_VOX2VOX, LTA_RAS2RAS = 0, 1
 LTA_TYPE_NAMES = {LTA_VOX2VOX: "LINEAR_VOX_TO_VOX", LTA_RAS2RAS: "LINEAR_RAS_TO_RAS"}
 THRESHOLDS = {"geometry_mm": 1e-3, "mapmovhdr_mm": 0.01, "ncc_mapmov": 0.995, "ncc_atlas_template": 0.95,
               "rigid_orthonormality": 1e-4}
+FRAME_THRESHOLDS = {"brain_inside_frac": 0.99}   # --inittp 0 only (added to the recorded thresholds there)
+BRAIN_REL = 0.05              # brain voxels of a scan for the frame check: > 5 % of its maximum
 DEFAULT_EPSIT = 0.03          # the tool's template-iteration stop (> 2 scans)
 TRUTH_FILE = "selftest_truth_world.txt"
 
@@ -326,6 +358,89 @@ def corner_distance(a, b, shape):
     return float(np.sqrt(((((np.asarray(a) - np.asarray(b)) @ c)[:3]) ** 2).sum(0)).max())
 
 
+# ------------------------------------------------------------------ template frame (--inittp 0)
+def flag_value(flags, name):
+    """Value after the last ``name`` in a flag list (later flags override earlier ones), or None."""
+    flags = [str(f) for f in flags]
+    val = None
+    for i, f in enumerate(flags[:-1]):
+        if f == name:
+            val = flags[i + 1]
+    return val
+
+
+def no_init(flags):
+    """True when the tool runs with --inittp 0 (no initial registration to a time point): its
+    template frame is then offset (module docstring) and it does not register 2 scans."""
+    val = flag_value(flags, "--inittp")
+    try:
+        return val is not None and int(val) == 0
+    except ValueError:
+        return False
+
+
+def translation(t):
+    out = np.eye(4)
+    out[:3, 3] = np.asarray(t, np.float64)
+    return out
+
+
+def brain_centre_ras(img, affine):
+    """Intensity-weighted centroid (RAS mm) of a skull-stripped scan (negative values count as 0),
+    the tool's brain centre (CostFunctions::centroid, without its 1-based voxel indices)."""
+    w = np.maximum(np.asarray(img, np.float64), 0.0)
+    tot = float(w.sum())
+    if not tot > 0:
+        raise ValueError("brain centre: the scan has no positive voxels")
+    idx = [float((w.sum(axis=tuple(k for k in range(3) if k != ax)) * np.arange(w.shape[ax])).sum()) / tot
+           for ax in range(3)]
+    return (np.asarray(affine, np.float64) @ np.r_[idx, 1.0])[:3]
+
+
+def common_translation(ras_maps, brain_centre):
+    """Common translation c (mm) of a group's scan -> template RAS maps M_i: with M_i' = T(-c) M_i the
+    plain mean of the template -> scan maps fixes the brain centre b, mean_i M_i'^-1 b = b, i.e.
+    c = Fbar^-1(b) - b with Fbar = mean_i M_i^-1. Every scan-to-scan map M_j'^-1 M_i' = M_j^-1 M_i
+    is unchanged, and c(T(t) M) = c(M) + t for any translation t of the tool's frame."""
+    inv = [np.linalg.inv(np.asarray(m, np.float64)) for m in ras_maps]
+    lin = np.mean([x[:3, :3] for x in inv], axis=0)
+    tr = np.mean([x[:3, 3] for x in inv], axis=0)
+    b = np.asarray(brain_centre, np.float64)
+    return np.linalg.solve(lin, b - tr) - b
+
+
+def tool_frame_to_atlas(shift, a):
+    """A 4x4 map or vox2ras given in the tool's template RAS frame, expressed in our atlas world
+    (shift = T(-c); None: the frames coincide, as without --inittp 0)."""
+    return a if shift is None else np.asarray(shift, np.float64) @ np.asarray(a, np.float64)
+
+
+def brain_inside_fraction(img, scan_to_atlas_vox, shape, rel=BRAIN_REL):
+    """Fraction of a scan's brain voxels (> rel x its maximum) that the scan -> atlas voxel map puts
+    inside the atlas grid, [0, n - 1] per axis (None for a scan without positive voxels)."""
+    img = np.asarray(img)
+    top = float(img.max())
+    if not top > 0:
+        return None
+    pts = np.nonzero(img > rel * top)
+    p = np.vstack([np.asarray(pts, np.float64), np.ones(len(pts[0]))])
+    q = (np.asarray(scan_to_atlas_vox, np.float64) @ p)[:3]
+    hi = np.asarray(shape[:3], np.float64)[:, None] - 1.0
+    return float(np.all((q >= 0.0) & (q <= hi), axis=0).mean())
+
+
+def centrality_mm(fwd_vox, mask, spacing):
+    """|mean_i fwd_i(x) - x| in mm at the voxels of ``mask`` (the evaluation's centrality, from the
+    matrices): (mean, max), or (None, None) for an empty mask."""
+    pts = np.nonzero(mask)
+    if not len(pts[0]):
+        return None, None
+    d = np.mean(np.asarray(fwd_vox, np.float64), axis=0) - np.eye(4)
+    u = d[:3, :3] @ np.asarray(pts, np.float64) + d[:3, 3:4]
+    n = np.sqrt(((u * np.asarray(spacing, np.float64)[:, None]) ** 2).sum(0))
+    return float(n.mean()), float(n.max())
+
+
 # ------------------------------------------------------------------ resampling and similarity
 def resample(src, src_affine, ref_shape, ref_affine, world_map=None, order=1, chunk=16):
     """src resampled onto a reference grid: out(y) = src(src_affine^-1 W ref_affine y), W = world_map
@@ -462,6 +577,8 @@ def parse_tool_log(text, flags=()):
         m = re.search(r"--inittp: Using TP (\d+)", text)
         if m:
             out["init_tp"] = int(m.group(1))
+        elif re.search(r"--inittp 0: No initialization", text):
+            out["init_tp"] = 0            # no initial registration: first mean from the original scans
     out["global_iterations"] = len(re.findall(r"Working on global iteration : \d+", text))
     ch = [float(x) for x in re.findall(r"Maxchange: ([-+0-9.eE]+)", text)]
     out["maxchange_mm"] = ch
@@ -476,30 +593,57 @@ def parse_tool_log(text, flags=()):
 
 
 # ------------------------------------------------------------------ conversion and checks
-def convert_group(subs, paths, d, ttype, controls=False):
+def _read_scan(s, shape, v):
+    im = nib.load(s["image"])
+    if tuple(im.shape[:3]) != shape or not np.allclose(im.affine, v, atol=1e-4):
+        raise ValueError("%s: grid differs from the first scan of the group" % s["image"])
+    return np.asarray(im.dataobj, np.float32).reshape(shape)
+
+
+def frame_gauge(subs, paths, shape, v):
+    """--inittp 0: the shift T(-c) that removes the common translation of the tool's maps (module
+    docstring; one pass over the LTAs and the scans before the conversion) and its record."""
+    raw = [lta_ras2ras(read_lta(p)) for p in paths["lta"]]
+    b = np.mean([brain_centre_ras(_read_scan(s, shape, v), v) for s in subs], axis=0)
+    c = np.asarray(common_translation(raw, b), np.float64)
+    rec = {"reason": "--inittp 0: the tool's no-initialisation path offsets its template frame by a common "
+                     "translation (initialAverageSet maps the mean centroid through the vox2ras twice)",
+           "definition": "M_i' = T(-c) M_i; c = Fbar^-1(b) - b, Fbar = mean_i M_i^-1 (template -> scan), b = mean "
+                         "of the scans' intensity-weighted centroids; scan-to-scan maps unchanged",
+           "brain_centre_ras_mm": b.tolist(), "common_translation_mm": c.tolist(),
+           "common_translation_norm_mm": float(np.linalg.norm(c)),
+           "grid_voxel0_ras_mm": np.asarray(v, np.float64)[:3, 3].tolist()}
+    return translation(-c), rec
+
+
+def convert_group(subs, paths, d, ttype, controls=False, gauge=False):
     """The tool's outputs (paths of tool_command) -> d/{matrices.npz, atlas.nii.gz, atlas_seg.nii.gz}
     and the checks of the module docstring. controls: also the NCC of the WRONG direction (scan
-    resampled through M_i instead of M_i^-1) per scan, for the self-test."""
+    resampled through M_i instead of M_i^-1) per scan, for the self-test. gauge (--inittp 0): remove
+    the common translation of the maps first and compare the tool's outputs in the shifted frame."""
     img0 = nib.load(subs[0]["image"])
     shape, v = tuple(int(x) for x in img0.shape[:3]), np.asarray(img0.affine, np.float64)
     spacing = np.sqrt((v[:3, :3] ** 2).sum(0))
     tmpl_data, vt, tshape = read_mgh(paths["template"])
+    shift, frame = frame_gauge(subs, paths, shape, v) if gauge else (None, None)
     rows, fv, labs = [], [], []
     atlas_sum = np.zeros(shape, np.float64)
+    cover = np.zeros(shape, np.int32) if frame is not None else None
     for i, s in enumerate(subs):
-        im = nib.load(s["image"])
-        if tuple(im.shape[:3]) != shape or not np.allclose(im.affine, v, atol=1e-4):
-            raise ValueError("%s: grid differs from the first scan of the group" % s["image"])
-        img = np.asarray(im.dataobj, np.float32).reshape(shape)
+        img = _read_scan(s, shape, v)
         lta = read_lta(paths["lta"][i])
-        m = lta_ras2ras(lta)
+        m_tool = lta_ras2ras(lta)
+        m = m_tool if shift is None else shift @ m_tool          # scan RAS -> our atlas world
         row = {"subject": s["dir"], "lta_type": lta["type"], "det": float(np.linalg.det(m[:3, :3]))}
         row["src_geometry_dev_mm"] = (corner_distance(geom_vox2ras(lta["src"]), v, shape)
                                       if lta["src"].get("valid") else None)
-        row["dst_geometry_dev_mm"] = (corner_distance(geom_vox2ras(lta["dst"]), vt, tshape)
+        row["dst_geometry_dev_mm"] = (corner_distance(tool_frame_to_atlas(shift, geom_vox2ras(lta["dst"])),
+                                                      tool_frame_to_atlas(shift, vt), tshape)
                                       if lta["dst"].get("valid") else None)
-        row["mapmovhdr_dev_mm"] = corner_distance(m @ v, read_mgh(paths["mapmovhdr"][i], data=False)[1], shape)
+        row["mapmovhdr_dev_mm"] = corner_distance(
+            m @ v, tool_frame_to_atlas(shift, read_mgh(paths["mapmovhdr"][i], data=False)[1]), shape)
         mm_data, mm_aff, mm_shape = read_mgh(paths["mapmov"][i])
+        mm_aff = tool_frame_to_atlas(shift, mm_aff)
         pred = resample(img, v, mm_shape, mm_aff, world_map=np.linalg.inv(m), order=3)
         row["ncc_vs_mapmov"] = ncc(pred, mm_data)
         if controls:
@@ -512,6 +656,13 @@ def convert_group(subs, paths, d, ttype, controls=False):
         moved = F.warp(img, fwd, order=1)
         atlas_sum += moved
         row["fwd_mean_mm"] = float(F.norm_mm(fwd, spacing).mean())
+        if frame is not None:
+            cover += moved > 0
+            row["brain_inside_frac"] = brain_inside_fraction(img, np.linalg.inv(fwd_vox), shape)
+            row["brain_inside_frac_uncorrected"] = brain_inside_fraction(
+                img, np.linalg.inv(fwd_vox_from_ras2ras(m_tool, v)), shape)
+            b = np.r_[frame["brain_centre_ras_mm"], 1.0]
+            row["brain_centre_disp_mm"] = float(np.linalg.norm((np.linalg.solve(m, b) - b)[:3]))
         if s["labels"]:
             lab = np.rint(np.asarray(nib.load(s["labels"]).dataobj, np.float32)).astype(np.int32).reshape(shape)
             labs.append(F.warp(lab, fwd, order=0))
@@ -527,16 +678,30 @@ def convert_group(subs, paths, d, ttype, controls=False):
     fv = np.stack(fv)
     iv = np.linalg.inv(fv)
     vi = np.linalg.inv(v)
+    note = ("mri_robust_template: fwd = atlas -> subject point map (x_subject = M x_atlas), inv = fwd^-1 "
+            "(= the tool's RAS2RAS subject -> template map in world units); vox = processed-grid voxel "
+            "coords, world = scanner (RAS) mm of the grid affine; atlas world = the tool's template RAS frame")
+    if frame is not None:
+        note += (" shifted by -c (--inittp 0: common translation of the maps removed, inv = T(-c) x the tool's "
+                 "map; c in _robust_template_work/<type>/<group>/rt_check.json frame)")
     np.savez(os.path.join(d, "matrices.npz"), subjects=np.array([s["dir"] for s in subs]), fwd_vox=fv, inv_vox=iv,
-             fwd_world=v @ fv @ vi, inv_world=v @ iv @ vi,
-             note="mri_robust_template: fwd = atlas -> subject point map (x_subject = M x_atlas), inv = fwd^-1 "
-                  "(= the tool's RAS2RAS subject -> template map in world units); vox = processed-grid voxel "
-                  "coords, world = scanner (RAS) mm of the grid affine; atlas world = the tool's template RAS frame")
-    tmpl_on_grid = resample(tmpl_data, vt, shape, v, order=1)
-    return summarize_checks(rows, ttype, ncc(atlas, tmpl_on_grid))
+             fwd_world=v @ fv @ vi, inv_world=v @ iv @ vi, note=note)
+    tmpl_on_grid = resample(tmpl_data, tool_frame_to_atlas(shift, vt), shape, v, order=1)
+    if frame is not None:
+        cen_mean, cen_max = centrality_mm(fv, 2 * cover >= len(subs), spacing)
+        xb = np.linalg.solve(v, np.r_[frame["brain_centre_ras_mm"], 1.0])
+        tc = np.asarray(geom_from_affine(tshape, vt)["cras"], np.float64)
+        unc = [r["brain_inside_frac_uncorrected"] for r in rows]
+        frame.update(
+            tool_template_cras_mm=tc.tolist(), template_cras_mm=(tc + shift[:3, 3]).tolist(),
+            centrality_mean_mm=cen_mean, centrality_max_mm=cen_max,
+            centrality_at_brain_centre_mm=float(np.linalg.norm(((fv.mean(0) @ xb - xb)[:3]) * spacing)),
+            atlas_mask_voxels=int((2 * cover >= len(subs)).sum()),
+            uncorrected_min_brain_inside_frac=None if any(x is None for x in unc) else float(min(unc)))
+    return summarize_checks(rows, ttype, ncc(atlas, tmpl_on_grid), frame)
 
 
-def summarize_checks(rows, ttype, ncc_template):
+def summarize_checks(rows, ttype, ncc_template, frame=None):
     def worst(key, fn):
         vals = [r[key] for r in rows]
         if any(x is None or not np.isfinite(x) for x in vals):
@@ -550,6 +715,10 @@ def summarize_checks(rows, ttype, ncc_template):
          "min_det": worst("det", min)}
     if ttype == "rigid":
         c["max_rigid_orthonormality_dev"] = worst("rigid_orthonormality_dev", max)
+    if frame is not None:
+        c["thresholds"].update(FRAME_THRESHOLDS)
+        c["min_brain_inside_frac"] = worst("brain_inside_frac", min)
+        c["frame"] = frame
     t = THRESHOLDS
     tests = [("lta_type", all(x in (LTA_VOX2VOX, LTA_RAS2RAS) for x in c["lta_types"])),
              ("matrices", c["min_det"] is not None and c["min_det"] > 0),
@@ -561,6 +730,9 @@ def summarize_checks(rows, ttype, ncc_template):
     if ttype == "rigid":
         tests.append(("rigid", c["max_rigid_orthonormality_dev"] is not None
                       and c["max_rigid_orthonormality_dev"] <= t["rigid_orthonormality"]))
+    if frame is not None:
+        tests.append(("frame", c["min_brain_inside_frac"] is not None
+                      and c["min_brain_inside_frac"] >= FRAME_THRESHOLDS["brain_inside_frac"]))
     c["failed"] = [name for name, ok in tests if not ok]
     c["pass"] = not c["failed"]
     return c
@@ -593,6 +765,12 @@ def run_one_group(tool, a, g, ttype, extra, info, grid_shape):
         subs = find_subjects(a.processed_dir, a.label_name, os.path.join(a.groups_dir, g + ".txt"))
         if len(subs) < 2:
             raise ValueError("group %s has %d scans" % (g, len(subs)))
+        flags = PRESETS[ttype] + list(extra)
+        gauge = no_init(flags)
+        if gauge and len(subs) < 3:
+            raise ValueError("group %s has %d scans: with --inittp 0 %s does not register 2 scans (its 2-scan path "
+                             "registers only from an initial time point), so this setting needs >= 3"
+                             % (g, len(subs), TOOL))
         shape = tuple(int(x) for x in nib.load(subs[0]["image"]).shape[:3])
         if grid_shape is not None and shape != grid_shape:
             raise ValueError("group %s is on a %s grid, the run on %s (one processed grid per run)" % (g, shape, grid_shape))
@@ -601,9 +779,9 @@ def run_one_group(tool, a, g, ttype, extra, info, grid_shape):
         log_path = os.path.join(work, "robust_template.log")
         t_tool = tool.run(args, log_path, a.timeout, cwd=sdir)
         with open(log_path, errors="replace") as f:
-            tinfo = parse_tool_log(f.read(), PRESETS[ttype] + list(extra))
+            tinfo = parse_tool_log(f.read(), flags)
         t1 = time.time()
-        checks = convert_group(subs, paths, stage, ttype, controls=getattr(a, "controls", False))
+        checks = convert_group(subs, paths, stage, ttype, controls=getattr(a, "controls", False), gauge=gauge)
         t_conv = time.time() - t1
         for p in paths["lta"] + paths["iscale"]:
             if os.path.isfile(p):
@@ -629,18 +807,31 @@ def run_one_group(tool, a, g, ttype, extra, info, grid_shape):
                           "+ writing the template, LTAs and the 2 x n verification volumes to node-local scratch) "
                           "with `threads` OpenMP threads, `parallel_groups` patients running at the same time on "
                           "the node; conversion_s = our matrices, atlas and checks (not part of the method)."}
+        if gauge:
+            convention = ("matrices.npz (python -m evaluation run --matrices); fwd_vox = V^-1 (T(-c) M)^-1 V with M "
+                          "the tool's RAS2RAS scan -> template map and c the common translation of the patient's "
+                          "maps (--inittp 0; checks.frame)")
+        else:
+            convention = ("matrices.npz (python -m evaluation run --matrices); "
+                          "fwd_vox = V^-1 M^-1 V with M the tool's RAS2RAS scan -> template map")
         meta = dict(info or {})
-        meta.update(group=g, type=ttype, subjects=[s["dir"] for s in subs], flags=PRESETS[ttype] + list(extra),
+        meta.update(group=g, type=ttype, subjects=[s["dir"] for s in subs], flags=flags,
                     command=[tool.binary] + [str(x) for x in args], tool_log=tinfo, timing=timing, checks=checks,
-                    dense_fields=False, convention="matrices.npz (python -m evaluation run --matrices); "
-                    "fwd_vox = V^-1 M^-1 V with M the tool's RAS2RAS scan -> template map")
+                    dense_fields=False, convention=convention)
         _write_json_atomic(meta, os.path.join(work, "run_info.json"))
-        return g, True, ("%d scans, %s %s, init TP %s, %d template iterations (last change %s mm), min NCC vs "
-                         "mapmov %.5f, mapmovhdr %.1e mm, geometry %.1e mm, atlas vs template %.4f" % (
-                             len(subs), TOOL, hms(t_tool), tinfo.get("init_tp"), tinfo["global_iterations"],
-                             tinfo["maxchange_mm"][-1] if tinfo["maxchange_mm"] else "n/a",
-                             checks["min_ncc_vs_mapmov"], checks["max_mapmovhdr_dev_mm"],
-                             checks["max_src_geometry_dev_mm"], checks["ncc_atlas_vs_template"]))
+        msg = ("%d scans, %s %s, init TP %s, %d template iterations (last change %s mm), min NCC vs "
+               "mapmov %.5f, mapmovhdr %.1e mm, geometry %.1e mm, atlas vs template %.4f" % (
+                   len(subs), TOOL, hms(t_tool), tinfo.get("init_tp"), tinfo["global_iterations"],
+                   tinfo["maxchange_mm"][-1] if tinfo["maxchange_mm"] else "n/a",
+                   checks["min_ncc_vs_mapmov"], checks["max_mapmovhdr_dev_mm"],
+                   checks["max_src_geometry_dev_mm"], checks["ncc_atlas_vs_template"]))
+        if gauge:
+            fr = checks["frame"]
+            msg += ("; frame shift %.1f mm removed: brain inside the atlas grid min %.4f (uncorrected %s), "
+                    "centrality %s mm" % (fr["common_translation_norm_mm"], checks["min_brain_inside_frac"],
+                                          _fmt(fr["uncorrected_min_brain_inside_frac"], "%.4f"),
+                                          _fmt(fr["centrality_mean_mm"], "%.3f")))
+        return g, True, msg
     except Exception as e:  # noqa: BLE001  (one failing patient must not stop the others)
         if os.path.isdir(work):
             with open(os.path.join(work, "error.txt"), "w") as f:
@@ -783,6 +974,22 @@ def _pair_errors(mats, truth, labels, members, wrong_direction=False):
     return np.concatenate(errs)
 
 
+def _linear_part_dev(m, shape):
+    """Max over the grid corners of |(L - I)(x - x0)| (mm on a 1 mm grid; L = linear part of m, x0 =
+    grid centre): how far a voxel map is from a pure translation."""
+    x0 = np.r_[(np.asarray(shape[:3], np.float64) - 1.0) / 2.0, 1.0]
+    return corner_distance(m, translation((m @ x0 - x0)[:3]), shape)
+
+
+# rigid: the tool's 2-scan (halfway) and iterative paths; affine (--inittp 0, where 2 scans are not
+# registered): the iterative path with 3 and 4 scans (MIRIAD patients have 4-12)
+SELFTEST_GROUPS = {"rigid": (("PA", ["S0_T1w", "S1_T1w"]), ("PB", ["S2_T1w", "S3_T1w", "S4_T1w"])),
+                   "affine": (("PA", ["S0_T1w", "S1_T1w", "S2_T1w"]),
+                              ("PB", ["S3_T1w", "S4_T1w", "S5_T1w", "S6_T1w"]))}
+SELFTEST_PATHS = {"rigid": "2 scans: halfway path, 3 scans: iterative",
+                  "affine": "3 and 4 scans: iterative path with --inittp 0"}
+
+
 def self_test(tool, keep=False):
     """Synthetic end-to-end test of the patient-level code with ``tool`` (see the module docstring)."""
     import types
@@ -801,10 +1008,10 @@ def self_test(tool, keep=False):
     affine = np.eye(4)
     affine[:3, 3] = (-30.0, -38.0, -21.0)       # RAS-aligned 1 mm grid, origin off the grid centre
     base, lab = synthetic_base(rng, shape)
-    groups = (("PA", ["S0_T1w", "S1_T1w"]), ("PB", ["S2_T1w", "S3_T1w", "S4_T1w"]))
     for ttype in ("rigid", "affine"):
+        groups = SELFTEST_GROUPS[ttype]
         proc = os.path.join(tmp, "processed_" + ttype)
-        truth = synthetic_processed(proc, base, lab, affine, rng, 5, ttype)
+        truth = synthetic_processed(proc, base, lab, affine, rng, sum(len(m) for _, m in groups), ttype)
         labels = {s: np.asarray(nib.load(os.path.join(proc, s, "labels_synthseg.nii.gz")).dataobj) for s in truth}
         gdir = os.path.join(tmp, "groups_" + ttype)
         os.makedirs(gdir)
@@ -820,8 +1027,8 @@ def self_test(tool, keep=False):
         wroot = os.path.join(out, "_%s_work" % METHOD_PREFIX, ttype)
         markers = {g: os.path.join(wroot, g, "run_info.json") for g, _ in groups}
         all_done = rc == 0 and all(os.path.isfile(p) for p in markers.values())
-        check("%s: run_groups rc 0, both patients done (2 scans: halfway path, 3 scans: iterative) (%.0f s)" % (
-            ttype, time.time() - t), all_done, "rc %s" % rc)
+        check("%s: run_groups rc 0, both patients done (%s) (%.0f s)" % (
+            ttype, SELFTEST_PATHS[ttype], time.time() - t), all_done, "rc %s" % rc)
         ctrl, corr = [], []
         for g, members in groups:
             cpath = os.path.join(wroot, g, "rt_check.json")
@@ -836,6 +1043,24 @@ def self_test(tool, keep=False):
                 log("%s %s: init TP %s (seed %s), %d template iterations, last change %s mm, %s %.1f s" % (
                     ttype, g, tl.get("init_tp"), tl.get("seed"), tl["global_iterations"], tl["maxchange_mm"][-1:],
                     TOOL, ri["timing"]["robust_template_s"]))
+            gauge = no_init(PRESETS[ttype])
+            if gauge:
+                with open(os.path.join(wroot, g, "robust_template.log"), errors="replace") as f:
+                    tl0 = parse_tool_log(f.read())
+                check("%s %s: the tool ran its no-initialisation path (--inittp 0 in its log)" % (ttype, g),
+                      tl0["init_tp"] == 0, "init TP %s" % tl0["init_tp"])
+                fr = c.get("frame")
+                check("%s %s: the common translation of the maps was removed (rt_check.json frame)" % (ttype, g),
+                      fr is not None, None if fr is None else "|c| %.2f mm" % fr["common_translation_norm_mm"])
+                if fr is not None:
+                    log("%s %s: the tool's template frame is offset by c = (%.2f, %.2f, %.2f) mm (RAS of grid voxel 0: "
+                        "(%.1f, %.1f, %.1f)); brain inside the atlas grid %s, uncorrected %s; centrality %s mm" % (
+                            (ttype, g) + tuple(fr["common_translation_mm"]) + tuple(fr["grid_voxel0_ras_mm"])
+                            + (_fmt(c.get("min_brain_inside_frac"), "%.4f"),
+                               _fmt(fr["uncorrected_min_brain_inside_frac"], "%.4f"),
+                               _fmt(fr["centrality_mean_mm"], "%.3f"))))
+                    check("%s %s: frame: with c removed every scan's brain maps into the atlas grid [min fraction]"
+                          % (ttype, g), "frame" not in c["failed"], _fmt(c.get("min_brain_inside_frac"), "%.4f"))
             check("%s %s: LTA type RAS2RAS; src geometry == NIfTI affine, dst == template header [mm]" % (ttype, g),
                   c["lta_types"] == [LTA_RAS2RAS] and "src_geometry" not in c["failed"]
                   and "dst_geometry" not in c["failed"],
@@ -860,9 +1085,14 @@ def self_test(tool, keep=False):
                   e.mean() < 0.5 and np.percentile(e, 99) < 1.5, "%.3f / %.3f" % (e.mean(), np.percentile(e, 99)))
             check("%s %s: control: wrong direction (M instead of M^-1) misses them (mean mm)" % (ttype, g),
                   ew.mean() > 1.0, "%.2f" % ew.mean())
-            dist = [corner_distance(np.linalg.inv(mats[s][0]), np.eye(4), shape) for s in members]
-            check("%s %s: every scan is moved to the template (no fixed time point) [min mm]" % (ttype, g),
-                  min(dist) > 0.1, "%.2f" % min(dist))
+            if gauge:       # the translation is the frame gauge: a fixed time point keeps its linear part
+                dist = [_linear_part_dev(np.linalg.inv(mats[s][0]), shape) for s in members]
+                check("%s %s: every scan is moved to the template (no fixed time point; linear part) [min mm]"
+                      % (ttype, g), min(dist) > 0.1, "%.2f" % min(dist))
+            else:
+                dist = [corner_distance(np.linalg.inv(mats[s][0]), np.eye(4), shape) for s in members]
+                check("%s %s: every scan is moved to the template (no fixed time point) [min mm]" % (ttype, g),
+                      min(dist) > 0.1, "%.2f" % min(dist))
             atlas = np.asarray(nib.load(os.path.join(gfields, "atlas.nii.gz")).dataobj)
             msk = atlas > 0.05 * atlas.max()
             gpts = np.argwhere(msk).T.astype(np.float64)
