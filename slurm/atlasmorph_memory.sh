@@ -21,7 +21,8 @@
 # 3. probes, one process each, 10 training iterations (--init-n 8): b3_seg (batch 3, default),
 #    b2_seg (batch 2), b1_seg (batch 1), b3_noseg (batch 3, --seg-weight 0)
 #    -> $PROJ/scratch/atlasmorph_mem/$SLURM_JOB_ID/probe_<cfg>.json (status ok|oom|error, TF peak MiB,
-#    median step time of iterations >= 2) + summary table
+#    median and mean step time of iterations >= 2, GPU name) + summary table. The probe runs the
+#    training step itself; compare its mean with the train records' step_s on the same GPU model.
 # 4. smoke run $PROJ/results/atlasmorph/smoke_$SLURM_JOB_ID: --iters 300 --val-every 100 --val-max 8
 #    --ckpt-every 50 --init-n 8, first with --max-iters 200, then the identical command without it
 #    (resumes from ckpt-200 to 300); prints the train / val / resume records.
@@ -125,7 +126,8 @@ if [ -n "$CONFIGS" ]; then
     # shellcheck disable=SC2086
     run -c 'import json, os, sys
 d = sys.argv[1]
-print("%-10s %-6s %12s %8s %8s  %s" % ("config", "status", "TF peak MiB", "step s", "data s", "fits 45056 MiB"))
+print("%-10s %-6s %12s %8s %8s %8s  %-14s  %s" % ("config", "status", "TF peak MiB", "step s", "mean s", "data s",
+      "fits 45056 MiB", "GPU"))
 for c in sys.argv[2:]:
     p = os.path.join(d, "probe_%s.json" % c)
     if not os.path.isfile(p):
@@ -134,8 +136,9 @@ for c in sys.argv[2:]:
     j = json.load(open(p))
     f = lambda v, fmt: ("-" if v is None else fmt % v)
     fits = j["status"] == "ok" and j["peak_mib"] is not None and j["peak_mib"] <= 45056
-    print("%-10s %-6s %12s %8s %8s  %s" % (c, j["status"], f(j["peak_mib"], "%.0f"), f(j["step_s"], "%.2f"),
-          f(j["data_wait_s"], "%.2f"), "yes" if fits else "no"))' "$OUTDIR" $CONFIGS
+    print("%-10s %-6s %12s %8s %8s %8s  %-14s  %s" % (c, j["status"], f(j["peak_mib"], "%.0f"), f(j["step_s"], "%.2f"),
+          f(j.get("step_s_mean"), "%.2f"), f(j["data_wait_s"], "%.2f"), "yes" if fits else "no",
+          (j.get("versions") or {}).get("gpu_name")))' "$OUTDIR" $CONFIGS
 fi
 
 echo "== smoke: $SMOKE"

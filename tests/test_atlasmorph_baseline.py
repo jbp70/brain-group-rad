@@ -1,7 +1,9 @@
 """AtlasMorph learned-template baseline (baselines/atlasmorph): numpy field conversion, parser and loss
-defaults, a Python 3.8 annotation scan, static checks of the slurm scripts, the training dry run, and
-the synthetic self-test groups on CPU. No TensorFlow import in this process: the TF self-test groups
-run as subprocesses (skipped without TensorFlow), so the module also runs in a Python 3.8 env without TF.
+defaults, a Python 3.8 annotation scan, static checks of the slurm scripts, the training dry run, the
+label loss (seg_ce vs the Keras form), the recomputed label warp and the synthetic self-test groups on
+CPU. TensorFlow is imported in this process only by TestSegCE / TestSharedVolumeWarp (tests.tf_setup
+first, in setUpClass); the TF self-test groups run as subprocesses. All of them skip without TensorFlow,
+so the module also runs in a Python 3.8 env without TF.
 
 Run alone: python -m unittest tests.test_atlasmorph_baseline -v
 """
@@ -94,7 +96,7 @@ class TestConfigDefaults(unittest.TestCase):
         got = (a.image_loss, a.image_weight, a.seg_weight, a.mean_weight, a.grad_weight, a.mean_cap, a.lr,
                a.batch_size, a.iters, a.val_every, a.ckpt_every, a.seed, a.init_n, a.num_workers, a.max_iters,
                a.max_hours, a.probe_iters, a.probe_json, a.val_max, a.force_resume, a.device, a.shape)
-        self.assertEqual(got, ("mse", 20.0, 0.2, 0.1, 1.0, 100, 1e-4, 3, 400000, 10000, 2000, 0, 100, 2, 0, 0.0,
+        self.assertEqual(got, ("mse", 20.0, 0.2, 0.1, 1.0, 100, 1e-4, 3, 400000, 10000, 1000, 0, 100, 2, 0, 0.0,
                                0, None, 0, False, "gpu", None))
 
     def test_loss_config(self):
@@ -383,6 +385,135 @@ class TestEvalDryRun(unittest.TestCase):
             self.assertEqual(os.listdir(tmp), [])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow not installed")
+class TestSegCE(unittest.TestCase):
+    """core.seg_ce (true-class probability, custom gradient) == the Keras form core.seg_ce_keras, and both ==
+    a float64 numpy reference of mean(log S - log q_y), in value and gradient, eager and in a tf.function.
+    Runs TensorFlow in this process on the default device (the GPU when there is one)."""
+
+    EPS = np.float32(1e-7)  # tf.keras.backend.epsilon()
+
+    @classmethod
+    def setUpClass(cls):
+        import tests.tf_setup  # noqa: F401  (TF32 off, GPU memory growth / limit; the first TF import)
+        import tensorflow as tf
+        from baselines.atlasmorph import core
+        cls.tf, cls.core = tf, core
+
+    def _inputs(self, seed):
+        """Softmax probabilities [3, 6, 7, 5, C] with planted clipped (0, 1e-9, 1, 1.5) and boundary
+        (eps, 1 - eps) values at the true class and at another class; labels incl. background."""
+        rng = np.random.RandomState(seed)
+        n_c = CFG.N_CLASSES
+        z = rng.normal(0, 4, (3, 6, 7, 5, n_c))
+        p = np.exp(z - z.max(-1, keepdims=True))
+        p = (p / p.sum(-1, keepdims=True)).astype(np.float32)
+        lab = rng.randint(0, n_c, p.shape[:-1])
+        pf, lf = p.reshape(-1, n_c), lab.reshape(-1)  # views
+        for i, v in enumerate(np.array([0.0, 1e-9, self.EPS, 3e-7, np.float32(1) - self.EPS, 1.0, 1.5], np.float32)):
+            pf[i, lf[i]] = v
+            pf[20 + i, (lf[20 + i] + 3) % n_c] = v
+        return p, lab
+
+    def _reference(self, p, lab, weight):
+        """float64 value and gradient of weight x mean(log S - log q_y) and the per-entry scale of the two
+        gradient terms (m_c g / S and m_y g / q_y, g = weight / n)."""
+        eps, hi = self.EPS, np.float32(1) - self.EPS
+        q = np.clip(p.astype(np.float64), eps, hi)
+        s = q.sum(-1, keepdims=True)
+        qy = np.take_along_axis(q, lab[..., None], -1)
+        m = (p >= eps) & (p <= hi)
+        is_y = np.arange(p.shape[-1]) == lab[..., None]
+        g = weight / lab.size
+        return (weight * float(np.mean(np.log(s) - np.log(qy))), m * g / s - (m & is_y) * g / qy,
+                m * g / s + (m & is_y) * g / qy)
+
+    def _value_grad(self, fn, p, lab, weight, graph):
+        tf = self.tf
+
+        def f(y, lt):
+            with tf.GradientTape() as tape:
+                tape.watch(y)
+                loss = weight * fn(lt, y)
+            return loss, tape.gradient(loss, y)
+
+        loss, g = (tf.function(f) if graph else f)(tf.constant(p), tf.constant(lab.astype(np.uint8)))
+        return float(loss), g.numpy().astype(np.float64)
+
+    def _assert_close(self, got, want, scale, msg):
+        nz = scale > 0
+        np.testing.assert_array_equal(got == 0, ~nz, msg + ": zero entries")
+        err = float((np.abs(got - want)[nz] / scale[nz]).max())
+        self.assertLessEqual(err, 1e-5, "%s: max diff %.2e of the term scale" % (msg, err))
+
+    def test_value_and_gradient(self):
+        for seed in (0, 1):
+            p, lab = self._inputs(seed)
+            v64, g64, scale = self._reference(p, lab, 0.2)
+            for graph in (False, True):
+                with self.subTest(seed=seed, graph=graph):
+                    vn, gn = self._value_grad(self.core.seg_ce, p, lab, 0.2, graph)
+                    vk, gk = self._value_grad(self.core.seg_ce_keras, p, lab, 0.2, graph)
+                    self.assertLessEqual(abs(vn - vk) / abs(vk), 1e-6, (vn, vk))
+                    self.assertLessEqual(abs(vn - v64) / abs(v64), 1e-6, (vn, v64))
+                    self._assert_close(gn, gk, scale, "seg_ce vs Keras")
+                    self._assert_close(gn, g64, scale, "seg_ce vs float64")
+                    self._assert_close(gk, g64, scale, "Keras vs float64")
+
+    def test_label_dtypes_and_known_values(self):
+        tf, core = self.tf, self.core
+        n_c = CFG.N_CLASSES
+        lab = np.random.RandomState(2).randint(0, n_c, (2, 4, 5, 3))
+        uniform = tf.constant(np.full(lab.shape + (n_c,), 1.0 / n_c, np.float32))
+        for dt in (np.uint8, np.int32, np.int64):
+            self.assertAlmostEqual(float(core.seg_ce(tf.constant(lab.astype(dt)), uniform)), np.log(n_c), places=5)
+        # one-hot: q_y = 1 - eps and 18 x eps: log(1 - eps + 18 eps) - log(1 - eps) = 1.8e-6, mostly the
+        # renormalisation (-log q_y alone = 1.2e-7); float32 rounds the sum near 1 by ~1e-7
+        onehot = tf.constant(np.eye(n_c, dtype=np.float32)[lab])
+        hi = np.float64(np.float32(1) - self.EPS)
+        want = np.log(hi + (n_c - 1) * np.float64(self.EPS)) - np.log(hi)
+        new = float(core.seg_ce(tf.constant(lab.astype(np.uint8)), onehot))
+        ref = float(core.seg_ce_keras(tf.constant(lab.astype(np.uint8)), onehot))
+        self.assertLessEqual(abs(new - want), 1e-6, (new, want))
+        self.assertLessEqual(abs(new - ref), 1e-6, (new, ref))
+
+
+@unittest.skipUnless(HAS_TF, "TensorFlow not installed")
+class TestSharedVolumeWarp(unittest.TestCase):
+    """SharedVolumeWarp with each sample's warp recomputed in the backward (the default) == the plain map_fn:
+    value and the gradients w.r.t. the volume and the flows, in a tf.function (the training path), with
+    flows that also sample outside the grid (nearest extrapolation). TensorFlow in this process."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tests.tf_setup  # noqa: F401  (TF32 off, GPU memory growth / limit; the first TF import)
+        import tensorflow as tf
+        from baselines.atlasmorph import core
+        cls.tf, cls.core = tf, core
+
+    def test_recompute_equals_plain(self):
+        tf, core = self.tf, self.core
+        rng = np.random.RandomState(3)
+        shape = (12, 10, 14)
+        vol = tf.Variable(rng.uniform(0, 1, (1,) + shape + (4,)).astype(np.float32))
+        flows = tf.constant(rng.normal(0, 2.0, (3,) + shape + (3,)).astype(np.float32))
+        wgt = tf.constant(rng.normal(size=(3,) + shape + (4,)).astype(np.float32))
+
+        def run(layer):
+            @tf.function
+            def f():
+                with tf.GradientTape() as tape:
+                    tape.watch(flows)
+                    obj = tf.reduce_sum(layer([vol, flows]) * wgt)
+                return [obj] + tape.gradient(obj, [vol, flows])
+            return [t.numpy() for t in f()]
+
+        self.assertTrue(core.SharedVolumeWarp().recompute)
+        got, want = run(core.SharedVolumeWarp()), run(core.SharedVolumeWarp(recompute=False))
+        for x, y, name in zip(got, want, ("value", "d/dvolume", "d/dflows")):
+            np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-5 * float(np.abs(y).max()), err_msg=name)
 
 
 @unittest.skipUnless(HAS_TF, "TensorFlow not installed")

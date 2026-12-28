@@ -10,7 +10,8 @@ paper's loss weights in the upstream code forms:
     image = voxel-mean squared error between the template warped to the subject (y_source) and the
             subject (MSE().loss; ``--image-loss ncc`` = batch mean of NCC().loss, the upstream default)
     seg   = voxel-mean categorical cross-entropy of the warped label template vs the train18 labels
-            (background included; probabilities clipped to [1e-7, 1 - 1e-7] by Keras)
+            (background included; the value of Keras' sparse CE from probabilities, which clips them to
+            [1e-7, 1 - 1e-7] and renormalises; computed from the true-class probability, core.seg_ce)
     mean  = MSE().loss(0, MeanStream(neg_flow, cap=100))   (centrality, upstream TemplateCreation)
     grad  = batch mean of Grad('l2', loss_mult=2).loss(pos_flow)   (smoothness of the full-res field)
 
@@ -100,7 +101,7 @@ def build_train_parser():
     p.add_argument("--batch-size", type=int, default=3)
     p.add_argument("--iters", type=int, default=400000)
     p.add_argument("--val-every", type=int, default=10000)
-    p.add_argument("--ckpt-every", type=int, default=2000)
+    p.add_argument("--ckpt-every", type=int, default=1000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--init-n", type=int, default=100,
                    help="initial templates from the first N training cases (upstream: mean of 100)")

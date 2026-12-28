@@ -8,9 +8,13 @@ Groups (``--groups g1,g2``, default all):
               SpatialTransformer(atlas, pos) equal evaluation.fields.warp with the converted fwd /
               inv (proves roles, axis order, units); compose(fwd, inv) ~ 0 for a smooth SVF.
   losses      NCC / MSE / Grad sanity values, cross-entropy of one-hot / uniform probabilities,
-              MeanStream state, output and gradient vs a numpy reference, SharedVolumeWarp ==
-              SpatialTransformer on the broadcast copy (values and logits gradient), softmax of the
-              initial logits ~ the initial label frequencies, LossConfig defaults.
+              seg_ce (true-class probability, custom gradient) == the Keras form seg_ce_keras in value
+              and gradient (eager with clipped / boundary probabilities vs a float64 reference, and in
+              a tf.function through softmax + SharedVolumeWarp: d/dlogits, d/dflows),
+              MeanStream state, output and gradient vs a numpy reference, SharedVolumeWarp (recompute
+              default and plain, eager and in a tf.function) == SpatialTransformer on the broadcast copy
+              (values, logits and flows gradients), softmax of the initial logits ~ the initial label
+              frequencies, LossConfig defaults.
   upstream    only with --upstream-dir <dir with clones voxelmorph/, neurite/, pystrum/ at the
               pinned commits>: upstream TemplateCreation vs the vendored one (weight names / shapes,
               forward outputs, MeanStream state), NCC / MSE / Grad, and one training step: upstream
@@ -253,6 +257,94 @@ def group_convention(chk, device="cpu", **_):
 
 
 # ------------------------------------------------------------------ group losses
+def _seg_ce_checks(chk, tf, core, rng):
+    """core.seg_ce (true-class probability, custom gradient) vs the Keras form core.seg_ce_keras:
+    (a) eager, probabilities with clipped (< eps, > 1 - eps) and boundary (== eps, == 1 - eps) entries:
+    value, and d/dy_seg per entry against the float32 scale of its two terms g / S and g / q_y;
+    (b) in a tf.function (the training path) through softmax + SharedVolumeWarp, with a vanished class
+    and a saturated background: value, d/dlogits, d/dflows."""
+    n_c = CFG.N_CLASSES
+    eps = np.float32(1e-7)  # tf.keras.backend.epsilon()
+    hi = np.float32(1) - eps
+    # (a) direct probabilities, labels incl. background; planted values at the true class and at another class
+    z = rng.normal(0, 3, (2, 8, 8, 8, n_c))
+    p = np.exp(z - z.max(-1, keepdims=True))
+    p = (p / p.sum(-1, keepdims=True)).astype(np.float32)
+    lab = rng.randint(0, n_c, p.shape[:-1])
+    pf, lf = p.reshape(-1, n_c), lab.reshape(-1)  # views
+    planted = np.array([0.0, 5e-8, eps, 2e-7, 0.5, hi, 1.0, 1.0000001], np.float32)
+    k = len(planted)
+    for i, v in enumerate(planted):
+        pf[i, lf[i]] = v
+        pf[k + i, (lf[k + i] + 1) % n_c] = v
+    y = tf.constant(p)
+    lt = tf.constant(lab.astype(np.uint8))
+    with tf.GradientTape(persistent=True) as tape:
+        tape.watch(y)
+        new = 0.2 * core.seg_ce(lt, y)  # the training weight: the custom gradient must use the upstream gradient
+        ref = 0.2 * core.seg_ce_keras(lt, y)
+    gn = tape.gradient(new, y).numpy().astype(np.float64)
+    gr = tape.gradient(ref, y).numpy().astype(np.float64)
+    del tape
+    q = np.clip(p.astype(np.float64), eps, hi)
+    s = q.sum(-1, keepdims=True)
+    qy = np.take_along_axis(q, lab[..., None], -1)
+    m = (p >= eps) & (p <= hi)
+    is_y = np.arange(n_c) == lab[..., None]
+    g = 0.2 / lab.size
+    scale = m * g / s + (m & is_y) * g / qy
+    exact = m * g / s - (m & is_y) * g / qy
+    nz = scale > 0
+
+    def rel_err(a, b):
+        return float((np.abs(a - b)[nz] / scale[nz]).max())
+
+    err, err_new, err_ref = rel_err(gn, gr), rel_err(gn, exact), rel_err(gr, exact)
+    zeros_same = np.array_equal(gn == 0, ~nz) and np.array_equal(gr == 0, ~nz)
+    v64 = 0.2 * float(np.mean(np.log(s) - np.log(qy)))
+    rv = abs(float(new) - float(ref)) / abs(float(ref))
+    rv64 = abs(float(new) - v64) / abs(v64)
+    chk("seg_ce (true class) == Keras sparse CE: value and d/dy_seg incl. clipped / boundary probabilities",
+        rv <= 1e-6 and rv64 <= 1e-6 and max(err, err_new, err_ref) <= 1e-5 and zeros_same,
+        "value %.7f vs %.7f (rel %.1e; float64 rel %.1e); grad max diff of the term scale %.1e (vs float64: "
+        "seg_ce %.1e, Keras %.1e); zero entries equal %s (%d of %d clipped)"
+        % (float(new), float(ref), rv, rv64, err, err_new, err_ref, zeros_same, int((~m).sum()), m.size))
+    # (b) tf.function through softmax + SharedVolumeWarp; class 5 vanishes in x < 7 (p ~ 1e-18), background
+    # saturates in x >= 9 (p == 1); true class = 5 / 0 in the inner parts of those slabs
+    shape_b = (16, 16, 16)
+    zl = rng.normal(0, 2, (1,) + shape_b + (n_c,)).astype(np.float32)
+    zl[0, :7, ..., 5] -= 40.0
+    zl[0, 9:, ..., 0] += 40.0
+    logits = tf.Variable(zl)
+    flows = tf.constant(np.stack([smooth_field(rng, shape_b, 1.0) for _ in range(2)]))
+    lab_b = rng.randint(0, n_c, (2,) + shape_b)
+    lab_b[:, 2:5] = 5
+    lab_b[:, 11:14] = 0
+    lab_bt = tf.constant(lab_b.astype(np.uint8))
+    sv = core.SharedVolumeWarp()
+
+    def run(fn):
+        @tf.function
+        def f():
+            with tf.GradientTape() as tape:
+                tape.watch(flows)
+                yb = sv([tf.nn.softmax(logits, -1), flows])
+                loss = 0.2 * fn(lab_bt, yb)
+            gl, gfl = tape.gradient(loss, [logits, flows])
+            return loss, gl, gfl, yb
+        return [t.numpy() for t in f()]
+
+    ln, gln, gfn, yb = run(core.seg_ce)
+    lr, glr, gfr, _ = run(core.seg_ce_keras)
+    n_low, n_high = int((yb < eps).sum()), int((yb > hi).sum())
+    rv = abs(float(ln) - float(lr)) / abs(float(lr))
+    rl, rf = _max_rel(gln, glr), _max_rel(gfn, gfr)
+    chk("seg_ce == Keras sparse CE in a tf.function via softmax + SharedVolumeWarp: value, d/dlogits, d/dflows",
+        rv <= 1e-6 and rl <= 1e-5 and rf <= 1e-5 and n_low > 0 and n_high > 0,
+        "value %.7f vs %.7f (rel %.1e), grad max rel %.1e / %.1e, warped entries < eps %d, > 1 - eps %d"
+        % (float(ln), float(lr), rv, rl, rf, n_low, n_high))
+
+
 def group_losses(chk, device="cpu", **_):
     tf, core = _tf()
     from baselines.atlasmorph.third_party.voxelmorph_tf import ne_layers as NL
@@ -286,6 +378,7 @@ def group_losses(chk, device="cpu", **_):
     ce2 = float(core.seg_ce(tf.constant(lab.astype(np.uint8)), tf.constant(np.full(onehot.shape, 1.0 / n_c, np.float32))))
     chk("cross-entropy: one-hot probabilities ~ 0, uniform == log %d" % n_c,
         ce1 < 1e-5 and abs(ce2 - np.log(n_c)) < 1e-5, "%.2e, %.6f vs %.6f" % (ce1, ce2, np.log(n_c)))
+    _seg_ce_checks(chk, tf, core, rng)
     # MeanStream: state and output after 3 calls vs numpy, gradient w.r.t. the current batch
     cap = 5.0
     ms = NL.MeanStream(cap=cap)
@@ -312,23 +405,33 @@ def group_losses(chk, device="cpu", **_):
         info.append("count %g grad %.4f" % (ref_count, float(gx.mean())))
     chk("MeanStream (cap 5): mean / count / output after 3 calls == numpy", ok, ", ".join(info))
     chk("MeanStream gradient w.r.t. the batch == alpha min(1, count/cap) / B", grad_ok, "")
-    # SharedVolumeWarp == SpatialTransformer on the broadcast copy (values, logits gradient)
+    # SharedVolumeWarp (recompute default and plain) == SpatialTransformer on the broadcast copy: values and
+    # the gradients w.r.t. the logits and the flows, eager and in a tf.function (the training path)
     nc5 = 5
     logits = tf.Variable(rng.normal(size=(1,) + shape + (nc5,)).astype(np.float32))
     flows = tf.constant(np.stack([smooth_field(rng, shape, 2.5) for _ in range(2)]))
     wgt = tf.constant(rng.normal(size=(2,) + shape + (nc5,)).astype(np.float32))
-    sv = core.SharedVolumeWarp()
     st = VXL.SpatialTransformer(interp_method="linear", fill_value=None)
-    with tf.GradientTape(persistent=True) as tape:
-        prob = tf.nn.softmax(logits, -1)
-        y1 = sv([prob, flows])
-        y2 = st([tf.tile(prob, [2, 1, 1, 1, 1]), flows])
-        l1 = tf.reduce_sum(y1 * wgt)
-        l2 = tf.reduce_sum(y2 * wgt)
-    g1, g2 = tape.gradient(l1, logits), tape.gradient(l2, logits)
-    dv, dg = _max_rel(y1.numpy(), y2.numpy()), _max_rel(g1.numpy(), g2.numpy())
-    chk("SharedVolumeWarp == SpatialTransformer(broadcast copy): values, logits gradient", dv <= 1e-5 and dg <= 1e-5,
-        "max rel %.1e, %.1e" % (dv, dg))
+    warps = (("recompute", core.SharedVolumeWarp()), ("plain", core.SharedVolumeWarp(recompute=False)),
+             ("broadcast", lambda xs: st([tf.tile(xs[0], [2, 1, 1, 1, 1]), xs[1]])))
+
+    def warp_grads(fn):
+        with tf.GradientTape() as tape:
+            tape.watch(flows)
+            y = fn([tf.nn.softmax(logits, -1), flows])
+            obj = tf.reduce_sum(y * wgt)
+        gl, gfl = tape.gradient(obj, [logits, flows])
+        return y, gl, gfl
+
+    res = {}
+    for name, fn in warps:
+        res[name] = [t.numpy() for t in warp_grads(fn)]
+        res[name + "_graph"] = [t.numpy() for t in tf.function(lambda fn=fn: warp_grads(fn))()]
+    ref = res["broadcast"]
+    worst = dict((k, max(_max_rel(a, b) for a, b in zip(v, ref))) for k, v in res.items() if k != "broadcast")
+    chk("SharedVolumeWarp (recompute default / plain, eager / tf.function) == SpatialTransformer(broadcast copy): "
+        "values, d/dlogits, d/dflows", max(worst.values()) <= 1e-5 and core.SharedVolumeWarp().recompute,
+        ", ".join("%s max rel %.1e" % kv for kv in sorted(worst.items())))
     # softmax of the initial logits ~ the initial label frequencies (real set_templates path)
     labs = [rng.randint(0, 5, shape).astype(np.uint8) for _ in range(4)]
     counts = np.stack([sum((lb == k) for lb in labs) for k in range(CFG.N_CLASSES)], -1)
@@ -669,8 +772,9 @@ def group_train(chk, device="cpu", tmp=None, **_):
                 st = json.load(f)
         chk("train: probe mode writes JSON with status ok (no run dir)",
             rc5 == 0 and st.get("status") == "ok" and st.get("step_s") is not None and
-            len(st.get("steps_s", [])) == 3 and not os.path.exists(os.path.join(tmp, "run_probe")),
-            "rc %s, step %s s" % (rc5, st.get("step_s")))
+            st.get("step_s_mean") is not None and len(st.get("steps_s", [])) == 3 and
+            not os.path.exists(os.path.join(tmp, "run_probe")),
+            "rc %s, step %s s (mean %s s)" % (rc5, st.get("step_s"), st.get("step_s_mean")))
     finally:
         if own:
             shutil.rmtree(tmp, ignore_errors=True)

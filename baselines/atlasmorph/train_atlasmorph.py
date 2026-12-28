@@ -10,9 +10,10 @@ class frequencies (logits log(p + 1e-3)); batches drawn with replacement, statel
 
 Outputs in --run-dir: config.json, initial_atlas.nii.gz, initial_atlas_seg.nii.gz (argmax), metrics.jsonl
 (train records every 100 iterations, val records), atlas/atlas_iter_XXXXXXX.nii.gz (every validation),
-ckpt/ (tf.train.CheckpointManager, ckpt-<iteration>, max_to_keep 1; model incl. both templates and the
-MeanStream state, Adam state, iteration), atlas_final.nii.gz, atlas_seg_final.nii.gz and done.json at
-the end. A run resumes from ckpt/ (same settings required unless --force-resume).
+ckpt/ (tf.train.CheckpointManager, ckpt-<iteration> every --ckpt-every iterations (default 1000),
+max_to_keep 1; model incl. both templates and the MeanStream state, Adam state, iteration),
+atlas_final.nii.gz, atlas_seg_final.nii.gz and done.json at the end. A run resumes from ckpt/ (same
+settings required unless --force-resume).
 Exit codes: 0 done (or stopped by --max-iters), 1 non-finite step (nothing saved) / other errors,
 2 bad arguments / config mismatch, 3 --max-hours reached (resubmit the identical command), 4 probe OOM.
 
@@ -140,7 +141,7 @@ def run_probe(args, core, tf, shape, n_classes, train_rows, cfg):
     """--probe-iters N: N training iterations (no validation / checkpoint / config) -> JSON."""
     out = {"status": "ok", "args": vars(args), "n_iters": int(args.probe_iters), "shape": list(shape),
            "n_classes": n_classes, "versions": core.versions(), "peak_mib": None, "step_s": None,
-           "data_wait_s": None, "steps_s": [], "waits_s": []}
+           "step_s_mean": None, "data_wait_s": None, "steps_s": [], "waits_s": []}
     rc = 0
     pf = None
     try:
@@ -176,13 +177,15 @@ def run_probe(args, core, tf, shape, n_classes, train_rows, cfg):
     later = steps[1:] if len(steps) > 1 else steps
     if later:
         out["step_s"] = float(np.median(later))
+        out["step_s_mean"] = float(np.mean(later))  # the statistic of the training records (window means)
         out["data_wait_s"] = float(np.median(waits[1:] if len(waits) > 1 else waits))
     out["peak_mib"] = core.gpu_peak_mib()
     d = os.path.dirname(os.path.abspath(args.probe_json))
     os.makedirs(d, exist_ok=True)
     write_json(args.probe_json, out)
-    print("probe %s: step %s s, data %s s, peak %s MiB" % (out["status"], out["step_s"], out["data_wait_s"],
-                                                           out["peak_mib"]), flush=True)
+    print("probe %s: step %s s (mean %s s), data %s s, peak %s MiB, GPU %s"
+          % (out["status"], out["step_s"], out["step_s_mean"], out["data_wait_s"], out["peak_mib"],
+             out["versions"].get("gpu_name")), flush=True)
     return rc
 
 

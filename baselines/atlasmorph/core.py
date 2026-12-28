@@ -14,11 +14,13 @@ plus our label-map template.
     y_target = SpatialTransformer(x, neg_flow)       subject warped to the template
     mean_stream = MeanStream(neg_flow, cap)          running mean of the recent neg flows (centrality)
     label template (n_classes > 0): logits = TemplateParam 'seg_template' [1, X, Y, Z, C] (ONE shared
-      volume), prob = softmax(logits), y_seg = SharedVolumeWarp(prob, pos_flow) [B, X, Y, Z, C]
+      volume), prob = softmax(logits), y_seg = SharedVolumeWarp(prob, pos_flow) [B, X, Y, Z, C] (each
+      sample's interpolation recomputed in the backward pass instead of kept, tf.recompute_grad)
 
 Losses (config.LossConfig, plan D3), from the training outputs [y_source, mean_stream, pos_flow (, y_seg)]:
 image = MSE().loss(x, y_source) (scalar voxel mean) or the batch mean of NCC().loss; seg = voxel mean of
-sparse categorical cross-entropy (y_seg vs train18 labels incl. background); mean = MSE().loss(0,
+Keras' sparse categorical cross-entropy (y_seg vs train18 labels incl. background), computed from the
+true-class probability (seg_ce; seg_ce_keras = the Keras call, kept as the reference); mean = MSE().loss(0,
 mean_stream); grad = batch mean of Grad('l2', loss_mult=2).loss(pos_flow); total = sum of weight x term.
 
 Training (plan D4): a tf.function step with a GradientTape over train_model(x, training=True), so the
@@ -134,13 +136,31 @@ class SharedVolumeWarp(KL.Layer):
     """Warp ONE volume [1, X, Y, Z, C] by every displacement field of a batch [B, X, Y, Z, 3] ->
     [B, X, Y, Z, C], with the vendored vxm_utils.transform (linear, fill_value None = nearest
     extrapolation, i.e. SpatialTransformer's sampling). Numerically equal to SpatialTransformer on a
-    broadcast copy of the volume, without materialising B copies of the C-channel volume."""
+    broadcast copy of the volume, without materialising B copies of the C-channel volume.
+    ``recompute`` True (default): each sample's warp is wrapped in tf.recompute_grad, so a gradient
+    tape keeps only its inputs and the backward pass recomputes the interpolation, instead of keeping
+    the 8 corner gathers [X, Y, Z, C] per sample from the forward pass; same values and gradients.
+    False: the plain map_fn (the reference)."""
+
+    def __init__(self, recompute=True, **kwargs):
+        super().__init__(**kwargs)
+        self.recompute = bool(recompute)
 
     def call(self, inputs):
         vol, flows = inputs
         v = vol[0]
-        return tf.map_fn(lambda f: VU.transform(v, f, interp_method="linear", fill_value=None), flows,
-                         fn_output_signature=vol.dtype)
+
+        def warp(vv, f):
+            return VU.transform(vv, f, interp_method="linear", fill_value=None)
+
+        if self.recompute:
+            warp = tf.recompute_grad(warp)
+        return tf.map_fn(lambda f: warp(v, f), flows, fn_output_signature=vol.dtype)
+
+    def get_config(self):
+        config = super().get_config().copy()
+        config.update({"recompute": self.recompute})
+        return config
 
     def compute_output_shape(self, input_shape):
         vol_shape, flow_shape = input_shape
@@ -239,10 +259,55 @@ class AtlasMorphModel(object):
 
 
 # ------------------------------------------------------------------ losses
-def seg_ce(labels, y_seg):
-    """Voxel mean of sparse categorical cross-entropy (Keras, from probabilities: clipped to
-    [1e-7, 1 - 1e-7], background included). labels [B, X, Y, Z] int, y_seg [B, X, Y, Z, C]."""
+def seg_ce_keras(labels, y_seg):
+    """Reference form of the label term (the original code; seg_ce is used for training): voxel mean
+    of Keras' sparse categorical cross-entropy from probabilities (clipped to [1e-7, 1 - 1e-7],
+    background included). It keeps three float32 tensors of the full [B, X, Y, Z, C] size until the
+    backward pass (the two clip_by_value outputs and the fused cross-entropy's backprop, which reuses
+    the buffer of the log). labels [B, X, Y, Z] int, y_seg [B, X, Y, Z, C]."""
     return tf.reduce_mean(tf.keras.losses.sparse_categorical_crossentropy(tf.cast(labels, tf.int32), y_seg))
+
+
+def seg_ce(labels, y_seg):
+    """Voxel mean of Keras' sparse categorical cross-entropy from probabilities (seg_ce_keras), computed
+    from the true-class probability. Keras clips the probabilities, q = clip(y_seg, eps, 1 - eps) with
+    eps = tf.keras.backend.epsilon() (1e-7), and takes the softmax cross-entropy of log q, which
+    renormalises the clipped probabilities:
+
+        loss = mean over voxels of  log S - log q_y,    S = sum_c q_c,   y = true class (background incl.)
+
+    Same value and gradient as seg_ce_keras up to float32 rounding. The gradient is the one TF derives
+    for the Keras form, written out (custom gradient): d loss / d y_c = (m_c / S - [c = y] m_y / q_y) / n,
+    m_c = 1 where eps <= y_c <= 1 - eps (where clip_by_value passes the gradient), n = number of voxels.
+    The backward keeps y_seg (alive anyway as the warp output) and four [B, X, Y, Z] tensors; the forward
+    has one transient full-size tensor (the clipped probabilities, summed at once) and the backward
+    builds the gradient (one full-size tensor) from boolean masks. labels [B, X, Y, Z] int in [0, C)
+    (not range-checked on GPU; data.load_labels checks them), y_seg [B, X, Y, Z, C]. The labels are
+    int64 inside: TF's GPU kernels of int32 Equal / Mul / Add run in host memory (on the CPU)."""
+    return _true_class_ce(y_seg, tf.cast(labels, tf.int64))
+
+
+@tf.custom_gradient
+def _true_class_ce(y_seg, labels):
+    eps = tf.constant(tf.keras.backend.epsilon(), y_seg.dtype)  # as Keras: _constant_to_tensor(epsilon(), dtype)
+    hi = 1 - eps                                                 # as Keras: 1 - epsilon_
+    q_sum = tf.reduce_sum(tf.clip_by_value(y_seg, eps, hi), axis=-1)
+    n_cls = tf.shape(y_seg, out_type=tf.int64)[-1]
+    flat = tf.range(tf.size(labels, out_type=tf.int64), dtype=tf.int64) * n_cls + tf.reshape(labels, [-1])
+    y_true = tf.reshape(tf.gather(tf.reshape(y_seg, [-1]), flat), tf.shape(labels))
+    q_true = tf.clip_by_value(y_true, eps, hi)
+    loss = tf.reduce_mean(tf.math.log(q_sum) - tf.math.log(q_true))
+
+    def grad(upstream):
+        g = upstream / tf.cast(tf.size(labels), y_seg.dtype)
+        zero = tf.zeros([], y_seg.dtype)
+        other = g / q_sum
+        d_seg = tf.where(tf.logical_and(y_seg >= eps, y_seg <= hi), other[..., None], zero)
+        d_true = tf.where(tf.logical_and(y_true >= eps, y_true <= hi), other - g / q_true, zero)
+        is_true = tf.equal(labels[..., None], tf.range(n_cls, dtype=tf.int64))
+        return tf.where(is_true, d_true[..., None], d_seg), None
+
+    return loss, grad
 
 
 def loss_terms(outputs, imgs, labels, cfg):
